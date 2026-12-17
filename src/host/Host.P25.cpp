@@ -244,7 +244,8 @@ void* Host::threadP25Writer(void* arg)
                     // if there is read frames from the P25 controller and write it
                     // to the modem
                     if (host->m_p25 != nullptr) {
-                        uint32_t nextLen = host->m_p25->peekFrameLength();
+                        bool nextImm = false;
+                        uint32_t nextLen = host->m_p25->peekFrameLength(&nextImm);
                         if (host->m_p25CtrlChannel) {
                             if (host->m_p25DedicatedTxTestTimer.hasExpired() && !host->m_p25DedicatedTxTestTimer.isPaused()) {
                                 host->m_p25DedicatedTxTestTimer.pause();
@@ -255,7 +256,9 @@ void* Host::threadP25Writer(void* arg)
                         }
 
                         if (nextLen > 0U) {
-                            bool ret = host->m_modem->hasP25Space(nextLen);
+                            // immediate frames use the modem's priority FIFO and must
+                            // not wait on normal P25 FIFO space (status lags up to 125 ms)
+                            bool ret = nextImm ? true : host->m_modem->hasP25Space(nextLen);
 
                             // are we connected to a V.24 device? if so, always force
                             // allow the write, V.24 modem status space can lag at call start; do not block
