@@ -470,3 +470,48 @@ Portions of this project are licensed under the GPLv2 License - see the [LICENSE
 >
 
 By using this software, you agree to indemnify, defend, and hold harmless the authors, contributors, and affiliated  parties from and against any and all claims, liabilities, damages, losses, or expenses (including reasonable  attorneys’ fees) arising out of or relating to any unlawful, unauthorized, or improper use of the software.
+
+
+---
+
+## PTBS Local Modifications (yanyuans fork)
+
+This fork is based on DVMProject/dvmhost R06A01 with local P25 trunking and PTBS fixes. All changes are source-level modifications; no credentials or site-specific configuration are stored in this repository.
+
+### 1. P25 trunking timing and call-release fixes (`cfe32811` / host)
+
+- `src/host/modem/Modem.h`, `Modem.cpp`, `ModemV24.cpp`
+  - Added `CMD_P25_DATA_IMM` (`0x3AU`) immediate-priority P25 data command.
+  - Immediate frames bypass the stale normal P25 FIFO space check and do not consume normal P25 FIFO space; V.24/DFSI path accepts the immediate command and normalizes the command byte.
+- `src/host/Host.P25.cpp`
+  - Pass the immediate-frame flag from the P25 TX queue when writing to the modem so grants are not blocked by normal FIFO status.
+- `src/host/p25/Control.h`, `Control.cpp`
+  - `peekFrameLength(bool* imm)` scans queues under lock and reports immediate queue priority.
+  - Loss watchdog is kept alive on every inbound RF frame so abrupt stream loss releases calls promptly.
+  - `permittedTG()` cancels a stale talkgroup hang timer, and hang expiry only clears a matching previous destination, preventing an old timer from clearing a new permit.
+
+### 2. RID ACL authoritative snapshot support
+
+- `src/common/network/packet/Master.cpp`
+  - `WL_RID` whitelist handler reads a high-bit snapshot marker (`0x80000000`) in the count field.
+  - When the snapshot marker is present, clears the local RID lookup table before applying the received RIDs.
+  - Commits the lookup file when entries exist or when an authoritative snapshot is received (including an empty snapshot, which clears `/etc/dvm/rid_acl.dat`).
+  - Remains compatible with legacy non-flagged `WL_RID` packets.
+
+### 3. P25 cluster metadata reported to the FNE
+
+- `src/common/network/Network.h`, `Network.cpp`
+  - Added `p25NetId` (WACN), `sysId`, `p25RfssId`, `siteId`, and `p25NAC` to `PeerMetadata`.
+  - Added `Network::setP25ClusterMetadata(...)`.
+  - `Network::writeConfig()` includes these fields in the RPTC config JSON sent to the FNE.
+- `src/host/Host.Config.cpp`
+  - Passes the host YAML `p25NetId`, `sysId`, `p25RfssId`, `siteId`, `p25NAC` values into `Network::setP25ClusterMetadata(...)`.
+
+### 4. FNE-originated extended-function source normalization
+
+- `src/host/p25/packet/ControlSignaling.cpp`
+  - For console/FNE-originated `IOSP_EXT_FNCT` radio check, inhibit/uninhibit, and dynamic regroup commands, normalizes `srcId` to `WUID_FNE` so the radio control channel accepts the command.
+
+### Deployment note
+
+The RID snapshot marker is used by the patched FNE `TrafficNetwork.cpp` (branch `fne-r06a01`). Deploy the updated DVMHost and FNE together for ACL deletion propagation.

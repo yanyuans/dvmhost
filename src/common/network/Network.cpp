@@ -104,6 +104,11 @@ Network::Network(const std::string& address, uint16_t port, uint16_t localPort, 
     m_rxAnalogStreamId = 0U;
 
     m_metadata = new PeerMetadata();
+    m_metadata->p25NetId = 0U;
+    m_metadata->sysId = 0U;
+    m_metadata->p25RfssId = 0U;
+    m_metadata->siteId = 0U;
+    m_metadata->p25NAC = 0U;
     m_mux = new RTPStreamMultiplex();
 }
 
@@ -252,6 +257,17 @@ void Network::setMetadata(const std::string& identity, uint32_t rxFrequency, uin
     m_metadata->longitude = longitude;
     m_metadata->height = height;
     m_metadata->location = location;
+}
+
+/* Sets P25 cluster identity metadata reported to the FNE. */
+
+void Network::setP25ClusterMetadata(uint32_t p25NetId, uint32_t sysId, uint8_t p25RfssId, uint8_t siteId, uint32_t p25NAC)
+{
+    m_metadata->p25NetId = p25NetId;
+    m_metadata->sysId = sysId;
+    m_metadata->p25RfssId = p25RfssId;
+    m_metadata->siteId = siteId;
+    m_metadata->p25NAC = p25NAC;
 }
 
 /* Sets REST API configuration settings from the modem. */
@@ -692,6 +708,13 @@ bool Network::writeConfig()
     rcon["password"].set<std::string>(m_metadata->restApiPassword);                 // REST API Password
     rcon["port"].set<uint16_t>(m_metadata->restApiPort);                            // REST API Port
     config["rcon"].set<json::object>(rcon);
+
+    // P25 cluster data
+    config["p25NetId"].set<uint32_t>(m_metadata->p25NetId);                         // P25 WACN / Network ID
+    config["sysId"].set<uint32_t>(m_metadata->sysId);                               // P25 System ID
+    config["p25RfssId"].set<uint8_t>(m_metadata->p25RfssId);                        // P25 RFSS ID
+    config["siteId"].set<uint8_t>(m_metadata->siteId);                              // P25 Site ID
+    config["p25NAC"].set<uint32_t>(m_metadata->p25NAC);                             // P25 Network Access Code
 
     uint32_t peerClass = PEER_CONN_CLASS::PEER_CONN_CLASS_STANDARD;
     config["peerClass"].set<uint32_t>(peerClass);                                   // Peer Connection Class
