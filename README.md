@@ -515,3 +515,30 @@ This fork is based on DVMProject/dvmhost R06A01 with local P25 trunking and PTBS
 ### Deployment note
 
 The RID snapshot marker is used by the patched FNE `TrafficNetwork.cpp` (branch `fne-r06a01`). Deploy the updated DVMHost and FNE together for ACL deletion propagation.
+
+
+---
+
+## FNE Branch Modifications (yanyuans fork, branch `fne-r06a01`)
+
+This branch is based on `yanyuans/dvmhost` master (DVMProject R06A01 source) and records local FNE-side modifications for PTBS.
+
+### Modified file
+
+- `src/fne/network/TrafficNetwork.cpp`
+
+### What changed and why
+
+- Non-replica RID whitelist updates previously returned early when the whitelist was empty, and sent chunks without clearing stale entries on the host. Deleting all ACL entries in the FNE therefore did not remove old RIDs from connected base stations, allowing radios to keep registering with stale local ACL files.
+- The patched code now always sends an authoritative RID list snapshot to connected non-replica peers, including an empty list (`count = 0`).
+- The first chunk marks the snapshot with high bit `0x80000000` in the count field. The patched DVMHost `WL_RID` handler clears the local RID lookup table before applying the snapshot and saves the empty table back to `/etc/dvm/rid_acl.dat`.
+- Chunking is fixed for lists larger than `MAX_RID_LIST_CHUNK` (50 entries): each chunk is at most 50 entries, bounds are clamped, and the first chunk carries the snapshot marker. Lists of exactly 50 entries no longer produce an erroneous empty trailing chunk.
+- Requires the matching DVMHost changes on `master` (authoritative `WL_RID` snapshot handling, P25 cluster metadata reporting).
+
+### Related DVMHost metadata support
+
+The corresponding host-side change in `Network.cpp` / `Network.h` / `Host.Config.cpp` reports WACN (`p25NetId`), `sysId`, `p25RfssId`, `siteId`, and `p25NAC` in the RPTC config JSON so the FNE and web panel can display complete cluster parameters.
+
+### Deployment note
+
+No credentials, API tokens, or site-specific configuration files are included in this branch.

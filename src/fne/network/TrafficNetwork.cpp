@@ -2642,44 +2642,25 @@ void TrafficNetwork::writeWhitelistRIDs(uint32_t peerId, uint32_t streamId, bool
         }
     }
 
-    if (ridWhitelist.size() == 0U) {
-        return;
-    }
-
-    // send a chunk of RIDs to the peer
+    // build authoritative list snapshot; high bit on the first chunk clears stale host entries
     PeerConnectionPtr connection = findPeer(peerId);
     if (connection != nullptr) {
-        uint32_t chunkCnt = (ridWhitelist.size() / MAX_RID_LIST_CHUNK) + 1U;
+        const uint32_t chunkCnt = (ridWhitelist.size() == 0U) ? 1U : (uint32_t)((ridWhitelist.size() + MAX_RID_LIST_CHUNK - 1U) / MAX_RID_LIST_CHUNK);
         for (uint32_t i = 0U; i < chunkCnt; i++) {
-            size_t listSize = ridWhitelist.size();
-            if (chunkCnt > 1U) {
-                listSize = MAX_RID_LIST_CHUNK;
-
-                if (i == chunkCnt - 1U) {
-                    // this is a disgusting dirty hack...
-                    listSize = ::abs((long)((i * MAX_RID_LIST_CHUNK) - ridWhitelist.size()));
-                }
-            }
-
-            if (listSize > ridWhitelist.size()) {
-                listSize = ridWhitelist.size();
-            }
-
-            // Ignore lists of size 0 (happens on even multiples of 50, TODO: there's probably a better fix for this)
-            if (listSize == 0) {
-                continue;
-            }
+            const size_t start = (size_t)i * MAX_RID_LIST_CHUNK;
+            const size_t listSize = (start < ridWhitelist.size()) ? std::min<size_t>(MAX_RID_LIST_CHUNK, ridWhitelist.size() - start) : 0U;
 
             // build dataset
             uint16_t bufSize = 4U + (listSize * 4U);
             DECLARE_UINT8_ARRAY(payload, bufSize);
 
-            SET_UINT32(listSize, payload, 0U);
+            const uint32_t countField = (uint32_t)listSize | (i == 0U ? 0x80000000U : 0U);
+            SET_UINT32(countField, payload, 0U);
 
             // write whitelisted IDs to whitelist payload
             uint32_t offs = 4U;
             for (uint32_t j = 0; j < listSize; j++) {
-                uint32_t id = ridWhitelist.at(j + (i * MAX_RID_LIST_CHUNK));
+                uint32_t id = ridWhitelist.at(start + j);
 
                 if (m_debug)
                     LogDebug(LOG_MASTER, "PEER %u (%s) whitelisting RID %u (%d / %d)", peerId, connection->identWithQualifier().c_str(),
