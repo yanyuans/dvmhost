@@ -515,3 +515,35 @@ This fork is based on DVMProject/dvmhost R06A01 with local P25 trunking and PTBS
 ### Deployment note
 
 The RID snapshot marker is used by the patched FNE `TrafficNetwork.cpp` (branch `fne-r06a01`). Deploy the updated DVMHost and FNE together for ACL deletion propagation.
+
+
+### 5. P25 Trellis 3/4 list decoder and PDU serial-number check (`master`)
+
+- `src/common/edac/Trellis.h`, `src/common/edac/Trellis.cpp`
+  - List size raised from 8 to 32 (`TRELLIS_34_MAX_LIST_PATHS = 32U`); the
+    decoder itself keeps up to 2048 local candidates (`TRELLIS_34_LOCAL_MAX_PATHS`)
+    on heap-backed thread-local storage instead of fixed stack arrays.
+  - `decode34List()` returns all retained candidate paths so the caller's CRC-9
+    check can pick a codeword that differs from the maximum-likelihood path under noise.
+  - Survivor lists are merged from all predecessor states in metric order; ties
+    at the truncation boundary are marked `truncated`. `prevRank` widened to 16 bits.
+- `src/common/p25/data/DataBlock.h`, `src/common/p25/data/DataBlock.cpp`
+  - `DataBlock::decode()` takes an optional `expectedSerialNo` (7-bit block serial).
+  - Confirmed PDUs try up to 2048 CRC-9 candidates; a candidate that matches both
+    CRC-9 and the expected serial number wins. If no candidate matches the serial,
+    the first CRC-9-valid candidate is used as fallback and a warning is logged.
+- `src/common/p25/data/Assembler.cpp`
+  - Passes the block index as the expected serial number for CONFIRMED PDUs.
+- `src/common/p25/lc/tsbk/TSBKFactory.cpp`
+  - Logs the raw 12-byte TSBK hex when an unknown LCO is encountered.
+
+### 6. KMM (OTAR) pass-through in CC-only / dedicated control mode
+
+- `src/host/p25/Control.cpp`
+  - Network PDUs are always handed to `Data::processNetwork()`; filtering of
+    non-AMBT/non-KMM PDUs now happens inside `Data`.
+- `src/host/p25/packet/Data.cpp`
+  - CC-only / dedicated-control mode still accepts KMM (OTAR) PDUs:
+    `UNENC_KMM`, `ENC_KMM`, `ENC_USER_DATA` (deferred EXSAP check),
+    `EXT_ADDR`, and RSP format PDUs are passed through; other SAPs are dropped
+    after assembly and the RF/network state is reset cleanly.

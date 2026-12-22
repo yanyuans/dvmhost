@@ -30,7 +30,7 @@ namespace edac
      * @{
      */
 
-    const uint32_t TRELLIS_34_MAX_LIST_PATHS = 8U;          // Maximum number of candidate paths returned by the 3/4 rate Trellis list decoder.
+    const uint32_t TRELLIS_34_MAX_LIST_PATHS = 32U;          // Maximum number of candidate paths returned by the 3/4 rate Trellis list decoder.
     const uint32_t TRELLIS_34_PAYLOAD_LENGTH_BYTES = 18U;   // Length in bytes of one decoded 3/4 rate Trellis payload.
 
     /** @} */

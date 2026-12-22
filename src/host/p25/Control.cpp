@@ -1687,14 +1687,6 @@ void Control::processNetwork()
 
     // is this a PDU?
     if (duid == DUID::PDU) {
-        if (m_controlOnly) {
-            if (m_debug) {
-                LogDebug(LOG_NET, "CC only mode, ignoring PDU from network");
-            }
-
-            return;
-        }
-
         m_networkWatchdog.start();
 
         uint32_t blockLength = GET_UINT24(buffer, 8U);
@@ -1705,8 +1697,9 @@ void Control::processNetwork()
             LogDebug(LOG_NET, "P25, duid = $%02X, MFId = $%02X, blockLength = %u, len = %u", duid, MFId, blockLength, length);
         }
 
-        if (!m_dedicatedControl)
-            m_data->processNetwork(data.get(), frameLength, currentBlock, blockLength, totalBlocks);
+        // Data::processNetwork filters non-AMBT/non-KMM PDUs when running as a
+        // dedicated or control-only CC; KMM (OTAR) PDUs must still reach RF.
+        m_data->processNetwork(data.get(), frameLength, currentBlock, blockLength, totalBlocks);
 
         return;
     }

@@ -53,6 +53,14 @@ TSBKFactory::~TSBKFactory() = default;
 
 /* Create an instance of a TSBK. */
 
+static void dumpUnknownTSBK(const char* fn, const uint8_t* tsbk, uint8_t mfId, uint8_t lco)
+{
+    char hex[P25_TSBK_LENGTH_BYTES * 3 + 1] = { 0 };
+    for (uint32_t i = 0U; i < P25_TSBK_LENGTH_BYTES; i++)
+        ::snprintf(&hex[i * 3], 4, "%02X ", tsbk[i]);
+    LogError(LOG_P25, "%s, unknown TSBK raw: %s", fn, hex);
+}
+
 std::unique_ptr<TSBK> TSBKFactory::createTSBK(const uint8_t* data, bool rawTSBK)
 {
     assert(data != nullptr);
@@ -144,6 +152,7 @@ std::unique_ptr<TSBK> TSBKFactory::createTSBK(const uint8_t* data, bool rawTSBK)
             break;
         default:
             LogError(LOG_P25, "TSBKFactory::createTSBK(), unknown TSBK LCO value, mfId = $%02X, lco = $%02X", mfId, lco);
+            dumpUnknownTSBK("TSBKFactory::createTSBK()", tsbk, mfId, lco);
             break;
         }
 

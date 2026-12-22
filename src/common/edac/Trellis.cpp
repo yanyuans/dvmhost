@@ -15,9 +15,12 @@
 
 using namespace edac;
 
+const uint32_t TRELLIS_34_LOCAL_MAX_PATHS = 2048U;
+
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 //  Constants
@@ -89,20 +92,18 @@ uint32_t Trellis::decode34List(const uint8_t* data, uint8_t* payloads, uint32_t 
     assert(payloads != nullptr);
 
     truncated = false;
-    if (maxPaths == 0U || maxPaths > TRELLIS_34_MAX_LIST_PATHS)
+    if (maxPaths == 0U || maxPaths > TRELLIS_34_LOCAL_MAX_PATHS)
         return 0U;
 
     int8_t dibits[98U];
     deinterleave(data, dibits, skipSymbols);
 
-    uint32_t metrics[TRELLIS_34_MAX_LIST_PATHS];
+    uint32_t metrics[TRELLIS_34_LOCAL_MAX_PATHS];
     uint32_t count = viterbi34(dibits, payloads, metrics, maxPaths, truncated);
 
-    uint32_t tied = 0U;
-    while (tied < count && metrics[tied] == metrics[0U])
-        tied++;
-
-    return tied;
+    // return all best candidate paths so the caller's CRC-9 check can select
+    // a codeword that differs from the maximum-likelihood path under noise
+    return count;
 }
 
 /* Encodes 3/4 rate Trellis. */
@@ -448,91 +449,112 @@ uint32_t Trellis::viterbi34(const int8_t* dibits, uint8_t* payloads, uint32_t* m
     assert(dibits != nullptr);
     assert(payloads != nullptr);
     assert(metrics != nullptr);
-    assert(maxPaths >= 1U && maxPaths <= TRELLIS_34_MAX_LIST_PATHS);
+    assert(maxPaths >= 1U && maxPaths <= TRELLIS_34_LOCAL_MAX_PATHS);
 
     // keep the best maxPaths survivors per state, ordered by metric
     struct Survivor {
         uint16_t metric;
+        uint16_t prevRank;
         uint8_t prevState;
-        uint8_t prevRank;
         bool truncated;
     };
 
-    Survivor trace[TRELLIS_STEPS][TRELLIS_34_STATES][TRELLIS_34_MAX_LIST_PATHS];
-    uint8_t traceCnt[TRELLIS_STEPS][TRELLIS_34_STATES];
-    ::memset(traceCnt, 0x00U, sizeof(traceCnt));
+    static thread_local std::vector<Survivor> trace;
+    static thread_local std::vector<Survivor> current;
+    trace.resize(TRELLIS_STEPS * TRELLIS_34_STATES * maxPaths);
+    current.resize(TRELLIS_34_STATES * maxPaths);
 
-    Survivor current[TRELLIS_34_STATES][TRELLIS_34_MAX_LIST_PATHS];
-    uint8_t currentCnt[TRELLIS_34_STATES];
+    auto T = [&](uint32_t step, uint32_t state, uint32_t rank) -> Survivor& {
+        return trace[(step * TRELLIS_34_STATES + state) * maxPaths + rank];
+    };
+    auto C = [&](uint32_t state, uint32_t rank) -> Survivor& {
+        return current[state * maxPaths + rank];
+    };
+
+    uint16_t traceCnt[TRELLIS_STEPS][TRELLIS_34_STATES];
+    uint16_t currentCnt[TRELLIS_34_STATES];
+    ::memset(traceCnt, 0x00U, sizeof(traceCnt));
     ::memset(currentCnt, 0x00U, sizeof(currentCnt));
-    current[0U][0U] = { 0U, 0U, 0U, false };
+    C(0U, 0U) = { 0U, 0U, 0U, false };
     currentCnt[0U] = 1U;
 
-    // for each step and destination state, retain the best maxPaths candidates across all predecessor states
+    // for each step and destination state, merge the sorted candidate lists from all predecessor states
     for (uint32_t i = 0U; i < TRELLIS_STEPS; i++) {
         const int8_t rx0 = dibits[i * 2U];
         const int8_t rx1 = dibits[i * 2U + 1U];
 
-        // for each destination state, merge candidates from all predecessor states in metric order
         for (uint32_t next = 0U; next < TRELLIS_34_STATES; next++) {
-            Survivor* best = trace[i][next];
-            uint32_t bestCnt = 0U;
-
-            // compute the branch metric for each predecessor state and insert its survivors in sorted order
+            uint16_t branch[TRELLIS_34_STATES];
             for (uint32_t state = 0U; state < TRELLIS_34_STATES; state++) {
                 const uint8_t point = ENCODE_TABLE_34[state * TRELLIS_34_STATES + next];
-                const uint32_t branch = (uint32_t)((::abs(POINT_DIBITS[point][0U] - rx0) + ::abs(POINT_DIBITS[point][1U] - rx1)) / 2);
-
-                // insert each predecessor survivor by metric, keeping only the best maxPaths candidates
-                for (uint32_t rank = 0U; rank < currentCnt[state]; rank++) {
-                    const uint16_t metric = (uint16_t)(current[state][rank].metric + branch);
-                    if (bestCnt == maxPaths && metric >= best[bestCnt - 1U].metric) {
-                        if (metric == best[bestCnt - 1U].metric) {
-                            for (uint32_t retained = 0U; retained < bestCnt; retained++) {
-                                if (best[retained].metric == metric)
-                                    best[retained].truncated = true;
-                            }
-                        }
-                        continue;
-                    }
-
-                    // find the insertion point, shifting worse candidates right and dropping the last if full
-                    uint32_t pos = (bestCnt < maxPaths) ? bestCnt++ : bestCnt - 1U;
-                    while (pos > 0U && best[pos - 1U].metric > metric) {
-                        best[pos] = best[pos - 1U];
-                        pos--;
-                    }
-
-                    best[pos] = { metric, (uint8_t)state, (uint8_t)rank, current[state][rank].truncated };
-                }
+                branch[state] = (uint16_t)((::abs(POINT_DIBITS[point][0U] - rx0) + ::abs(POINT_DIBITS[point][1U] - rx1)) / 2);
             }
 
-            traceCnt[i][next] = (uint8_t)bestCnt;
+            uint32_t idx[TRELLIS_34_STATES];
+            ::memset(idx, 0x00U, sizeof(idx));
+            uint32_t total = 0U;
+            for (uint32_t state = 0U; state < TRELLIS_34_STATES; state++)
+                total += currentCnt[state];
+            const uint32_t bestCnt = (total < maxPaths) ? total : maxPaths;
+
+            for (uint32_t out = 0U; out < bestCnt; out++) {
+                uint32_t bestState = 0U;
+                uint32_t bestMetric = UINT32_MAX;
+                for (uint32_t state = 0U; state < TRELLIS_34_STATES; state++) {
+                    if (idx[state] >= currentCnt[state])
+                        continue;
+                    const uint32_t metric = (uint32_t)C(state, idx[state]).metric + branch[state];
+                    if (metric < bestMetric) {
+                        bestMetric = metric;
+                        bestState = state;
+                    }
+                }
+
+                const Survivor& prev = C(bestState, idx[bestState]);
+                Survivor& dst = T(i, next, out);
+                dst.metric = (uint16_t)bestMetric;
+                dst.prevState = (uint8_t)bestState;
+                dst.prevRank = (uint16_t)idx[bestState];
+                dst.truncated = prev.truncated;
+                idx[bestState]++;
+            }
+
+            if (total > maxPaths && bestCnt > 0U) {
+                uint32_t bestRemaining = UINT32_MAX;
+                for (uint32_t state = 0U; state < TRELLIS_34_STATES; state++) {
+                    if (idx[state] >= currentCnt[state])
+                        continue;
+                    const uint32_t metric = (uint32_t)C(state, idx[state]).metric + branch[state];
+                    if (metric < bestRemaining)
+                        bestRemaining = metric;
+                }
+                if (bestRemaining == T(i, next, bestCnt - 1U).metric)
+                    T(i, next, bestCnt - 1U).truncated = true;
+            }
+
+            traceCnt[i][next] = (uint16_t)bestCnt;
         }
 
-        // copy the retained survivors into the current path lists for the next trellis step
         for (uint32_t state = 0U; state < TRELLIS_34_STATES; state++) {
             currentCnt[state] = traceCnt[i][state];
             for (uint32_t rank = 0U; rank < currentCnt[state]; rank++)
-                current[state][rank] = trace[i][state][rank];
+                C(state, rank) = T(i, state, rank);
         }
     }
 
-    // backtrack each retained path from the final state to recover its tribits and metric
     const uint32_t count = traceCnt[TRELLIS_STEPS - 1U][0U];
-    const uint16_t bestMetric = trace[TRELLIS_STEPS - 1U][0U][0U].metric;
+    const uint16_t bestMetric = T(TRELLIS_STEPS - 1U, 0U, 0U).metric;
     for (uint32_t path = 0U; path < count; path++) {
         uint8_t tribits[TRELLIS_STEPS];
         uint8_t state = 0U;
-        uint8_t rank = (uint8_t)path;
+        uint32_t rank = path;
 
-        metrics[path] = trace[TRELLIS_STEPS - 1U][0U][path].metric;
-        if (metrics[path] == bestMetric && trace[TRELLIS_STEPS - 1U][0U][path].truncated)
+        metrics[path] = T(TRELLIS_STEPS - 1U, 0U, path).metric;
+        if (metrics[path] == bestMetric && T(TRELLIS_STEPS - 1U, 0U, path).truncated)
             truncated = true;
 
-        // follow predecessor state and rank links backward, recording each tribit
         for (int32_t i = (int32_t)TRELLIS_STEPS - 1; i >= 0; i--) {
-            const Survivor& survivor = trace[i][state][rank];
+            const Survivor& survivor = T((uint32_t)i, state, rank);
             tribits[i] = state;
             state = survivor.prevState;
             rank = survivor.prevRank;

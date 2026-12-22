@@ -173,7 +173,8 @@ bool Assembler::disassemble(const uint8_t* pduBlock, uint32_t blockLength, bool 
                 ::memset(buffer, 0x00U, P25_PDU_FEC_LENGTH_BYTES);
                 ::memcpy(buffer, m_rawPDU + offset, P25_PDU_FEC_LENGTH_BYTES);
 
-                bool ret = dataBlocks[i].decode(buffer, dataHeader);
+                bool ret = dataBlocks[i].decode(buffer, dataHeader, false,
+                    (dataHeader.getFormat() == PDUFormatType::CONFIRMED) ? (int16_t)i : (int16_t)-1);
                 if (ret) {
                     // if we are getting unconfirmed or confirmed blocks, and if we've reached the total number of blocks
                     // set this block as the last block for full packet CRC

@@ -45,6 +45,20 @@ const uint32_t SNDCP_STANDBY_TIMEOUT = 60U;
 #define P25_PDU_NATIVE_MODEM_GUARD_MS 750U
 
 // ---------------------------------------------------------------------------
+//  KMM (OTAR) helpers
+// ---------------------------------------------------------------------------
+
+static bool mightBeKMMHeader(const DataHeader& header)
+{
+    // encrypted KMM is carried as ENC_USER_DATA with an auxiliary ES whose EXSAP
+    // is only resolved once the full PDU has been assembled; EXT_ADDR can also
+    // carry KMM via EXSAP. Final SAP is re-checked after assembly.
+    uint8_t sap = header.getSAP();
+    return sap == PDUSAP::UNENC_KMM || sap == PDUSAP::ENC_KMM ||
+           sap == PDUSAP::ENC_USER_DATA || sap == PDUSAP::EXT_ADDR;
+}
+
+// ---------------------------------------------------------------------------
 //  Public Class Members
 // ---------------------------------------------------------------------------
 
@@ -117,8 +131,10 @@ bool Data::process(uint8_t* data, uint32_t len)
                 return false;
             }
 
-            // if we're a dedicated CC or in control only mode, we only want to handle AMBTs. Otherwise return
-            if ((m_p25->m_dedicatedControl || m_p25->m_controlOnly) && !lc::AMBT::isMBT(m_rfAssembler->dataHeader)) {
+            // if we're a dedicated CC or in control only mode, we only want to handle AMBTs and KMM (OTAR). Otherwise return
+            if ((m_p25->m_dedicatedControl || m_p25->m_controlOnly) &&
+                !lc::AMBT::isMBT(m_rfAssembler->dataHeader) && !mightBeKMMHeader(m_rfAssembler->dataHeader) &&
+                m_rfAssembler->dataHeader.getFormat() != PDUFormatType::RSP) {
                 if (m_debug) {
                     LogDebug(LOG_RF, "CC only mode, ignoring non-AMBT PDU from RF");
                 }
@@ -290,6 +306,21 @@ bool Data::process(uint8_t* data, uint32_t len)
                 uint8_t sap = (m_rfAssembler->getExtendedAddress()) ? m_rfAssembler->dataHeader.getEXSAP() : m_rfAssembler->dataHeader.getSAP();
                 if (m_rfAssembler->getAuxiliaryES())
                     sap = m_rfAssembler->dataHeader.getEXSAP();
+
+                if ((m_p25->m_dedicatedControl || m_p25->m_controlOnly) &&
+                    !lc::AMBT::isMBT(m_rfAssembler->dataHeader) &&
+                    sap != PDUSAP::UNENC_KMM && sap != PDUSAP::ENC_KMM) {
+                    if (m_debug) {
+                        LogDebug(LOG_RF, "CC only mode, ignoring non-AMBT/non-KMM PDU from RF, sap = $%02X", sap);
+                    }
+
+                    m_rfPDUCount = 0U;
+                    m_rfPDUBits = 0U;
+                    m_rfPduUserDataLength = 0U;
+                    ::memset(m_rfPDU, 0x00U, P25_PDU_FRAME_LENGTH_BYTES + 2U);
+                    m_p25->m_rfState = RS_RF_LISTENING;
+                    return false;
+                }
 
                 uint32_t srcId = (m_rfAssembler->getExtendedAddress()) ? m_rfAssembler->dataHeader.getSrcLLId() : m_rfAssembler->dataHeader.getLLId();
                 uint32_t dstId = m_rfAssembler->dataHeader.getLLId();
@@ -494,8 +525,10 @@ bool Data::processNetwork(uint8_t* data, uint32_t len, uint8_t currentBlock, uin
                             return false;
                         }
 
-                        // if we're a dedicated CC or in control only mode, we only want to handle AMBTs. Otherwise return
-                        if ((m_p25->m_dedicatedControl || m_p25->m_controlOnly) && !lc::AMBT::isMBT(m_netAssembler->dataHeader)) {
+                        // if we're a dedicated CC or in control only mode, we only want to handle AMBTs and KMM (OTAR). Otherwise return
+                        if ((m_p25->m_dedicatedControl || m_p25->m_controlOnly) &&
+                            !lc::AMBT::isMBT(m_netAssembler->dataHeader) && !mightBeKMMHeader(m_netAssembler->dataHeader) &&
+                            m_netAssembler->dataHeader.getFormat() != PDUFormatType::RSP) {
                             if (m_debug) {
                                 LogDebug(LOG_NET, "CC only mode, ignoring non-AMBT PDU from network");
                             }
@@ -575,6 +608,21 @@ bool Data::processNetwork(uint8_t* data, uint32_t len, uint8_t currentBlock, uin
                             uint8_t sap = (m_netAssembler->getExtendedAddress()) ? m_netAssembler->dataHeader.getEXSAP() : m_netAssembler->dataHeader.getSAP();
                             if (m_netAssembler->getAuxiliaryES())
                                 sap = m_netAssembler->dataHeader.getEXSAP();
+
+                            if ((m_p25->m_dedicatedControl || m_p25->m_controlOnly) &&
+                                !lc::AMBT::isMBT(m_netAssembler->dataHeader) &&
+                                sap != PDUSAP::UNENC_KMM && sap != PDUSAP::ENC_KMM) {
+                                if (m_debug) {
+                                    LogDebug(LOG_NET, "CC only mode, ignoring non-AMBT/non-KMM PDU from network, sap = $%02X", sap);
+                                }
+
+                                m_netPduUserDataLength = 0U;
+                                m_p25->m_netState = RS_NET_IDLE;
+                                m_p25->m_networkWatchdog.stop();
+                                m_p25->m_network->resetP25();
+                                resetReceivedBlocks();
+                                break;
+                            }
 
                             // handle standard P25 service access points
                             switch (sap) {
