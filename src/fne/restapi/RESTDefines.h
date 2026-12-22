@@ -43,6 +43,7 @@
 #define FNE_GET_RID_OPERATION_HISTORY   "^/rid/operation/last/([0-9]+)$"
 #define FNE_GET_P25_RID_STATUS_BASE     "/p25/rid/status/"
 #define FNE_GET_P25_RID_STATUS          "^/p25/rid/status/([0-9]+)$"
+#define FNE_PUT_P25_KMF_REKEY           "/p25/kmf/rekey"
 
 #define FNE_GET_TGID_QUERY              "/tg/query"
 #define FNE_PUT_TGID_ADD                "/tg/add"
@@ -67,6 +68,7 @@
 #define FNE_GET_RELOAD_RIDS             "/reload-rids"
 #define FNE_GET_RELOAD_PEERLIST         "/reload-peers"
 #define FNE_GET_RELOAD_CRYPTO           "/reload-crypto"
+#define FNE_GET_RELOAD_KEYSETS          "/reload-keysets"
 
 #define FNE_GET_STATS                   "/stats"
 #define FNE_GET_HEALTH                  "/health"

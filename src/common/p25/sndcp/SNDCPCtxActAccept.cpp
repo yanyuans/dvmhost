@@ -25,6 +25,7 @@ using namespace p25::sndcp;
 /* Initializes a new instance of the SNDCPCtxActAccept class. */
 
 SNDCPCtxActAccept::SNDCPCtxActAccept() : SNDCPPacket(),
+    m_version(1U),
     m_priority(4U),
     m_readyTimer(SNDCPReadyTimer::TEN_SECONDS),
     m_standbyTimer(SNDCPStandbyTimer::ONE_MINUTE),
@@ -62,6 +63,31 @@ void SNDCPCtxActAccept::encode(uint8_t* data)
     data[2U] = ((m_standbyTimer << 4U) & 0xF0U) +                                   // Standby Timer
         (m_nat & 0x0FU);                                                            // NAT
 
+    if (m_version >= 3U) {
+        uint32_t o = 3U;
+        if (m_nat == SNDCPNAT::IPV4_DYN_ADDR) {
+            data[o++] = (uint8_t)((m_ipAddress >> 24) & 0xFFU);                     // IP Address
+            data[o++] = (uint8_t)((m_ipAddress >> 16) & 0xFFU);
+            data[o++] = (uint8_t)((m_ipAddress >> 8) & 0xFFU);
+            data[o++] = (uint8_t)((m_ipAddress >> 0) & 0xFFU);
+        }
+
+        data[o++] = 0U;                                                             // IPHC
+        data[o++] = 0U;                                                             // VJ TCP Slots
+        data[o++] = 0U;                                                             // TCP Slots
+        SET_UINT16(0U, data, o); o += 2U;                                           // Non-TCP Slots
+        data[o++] = 0x01U;                                                          // MAX_INT_FHD
+        data[o++] = 0x00U;                                                          // MAX_TME_FHD
+        data[o++] = 0x3CU;                                                          // MAX_HDR_SIZE
+        data[o++] = ((m_mtu << 4U) & 0xF0U);                                        // MTU
+        data[o++] = (m_mdpco & 0x0FU);                                              // MDPCO
+        SET_UINT16(m_sndcpDAC, data, o); o += 2U;                                   // Data Access Control
+        data[o++] = 0U;                                                             // APN
+        data[o++] = 0U;                                                             // PCO
+        data[o++] = 0U;                                                             // MSO
+        return;
+    }
+
     data[3U] = (uint8_t)((m_ipAddress >> 24) & 0xFFU);                              // IP Address
     data[4U] = (uint8_t)((m_ipAddress >> 16) & 0xFFU);
     data[5U] = (uint8_t)((m_ipAddress >> 8) & 0xFFU);
@@ -72,6 +98,11 @@ void SNDCPCtxActAccept::encode(uint8_t* data)
     data[10U] = (m_mdpco & 0x0FU);                                                  // MDPCO
 
     SET_UINT16(m_sndcpDAC, data, 11U);                                              // Data Access Control
+
+    if (m_version == 2U) {
+        data[13U] = 0U;                                                             // APN
+        data[14U] = 0U;                                                             // PCO
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -82,6 +113,7 @@ void SNDCPCtxActAccept::encode(uint8_t* data)
 
 void SNDCPCtxActAccept::copy(const SNDCPCtxActAccept& data)
 {
+    m_version = data.m_version;
     m_priority = data.m_priority;
     m_readyTimer = data.m_readyTimer;
     m_standbyTimer = data.m_standbyTimer;

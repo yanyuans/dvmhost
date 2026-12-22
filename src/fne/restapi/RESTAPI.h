@@ -425,6 +425,13 @@ namespace fne_restapi
          * @param match HTTP request matcher.
          */
         void restAPI_GetReloadCrypto(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; implements reload active keyset cache request.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_GetReloadKeysets(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
 
         /**
          * @brief REST API endpoint; implements get statistics request.
@@ -542,6 +549,13 @@ namespace fne_restapi
          * @param match HTTP request matcher.
          */
         void restAPI_PutP25RID(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; implements remote KMF rekey request.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_PutP25KmfRekey(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
 
         /**
          * @brief REST API endpoint; retrieves the latest P25 subscriber status.

@@ -46,6 +46,8 @@ class FNETestHooks;
 
 namespace network
 {
+    class P25OTARService;
+
     namespace callhandler
     {
         namespace packetdata
@@ -118,6 +120,30 @@ namespace network
                     uint8_t algId = P25DEF::ALGO_UNENCRYPT, uint16_t kId = 0U, const uint8_t* mi = nullptr);
 
                 /**
+                 * @brief Pages an idle subscriber on its control channel to bring it onto a data channel.
+                 * @param llId Logical Link ID of the subscriber.
+                 * @param nsapi NSAPI to advertise in the page, or 0 to use the last known context value.
+                 * @returns bool True if a data page was sent, otherwise false.
+                 */
+                bool pageSubscriber(uint32_t llId, uint8_t nsapi = 0U);
+
+                /**
+                 * @brief Determines whether a subscriber is on a data channel and can receive a downlink PDU.
+                 * @param llId Logical Link ID of the subscriber.
+                 * @returns bool True if the subscriber is settled on a data channel, otherwise false.
+                 */
+                bool subscriberReadyForDownlink(uint32_t llId);
+
+                /**
+                 * @brief Clears any record of a confirmed downlink still awaiting its link-layer ACK
+                 *        and marks the subscriber ready, e.g. after receiving a KMM response that
+                 *        proves the downlink was delivered even though the OSP ACK was missing or
+                 *        carried an unexpected status byte.
+                 * @param llId Logical Link ID of the subscriber.
+                 */
+                void acknowledgeSNDCPDownlink(uint32_t llId);
+
+                /**
                  * @brief Updates the timer by the passed number of milliseconds.
                  * @param ms Number of milliseconds.
                  */
@@ -142,6 +168,7 @@ namespace network
                 void setDebug(bool debug) { m_debug = debug; }
 
             private:
+                friend class ::network::P25OTARService;
 #if defined(CATCH2_TEST_COMPILATION)
                 friend class ::FNETestHooks;
 #endif
@@ -450,6 +477,11 @@ namespace network
                  * @returns uint32_t Allocated IP address.
                  */
                 uint32_t allocateIPAddress(uint32_t llId);
+                /**
+                 * @brief Helper to add the host route for a subscriber SNDCP address through the virtual tunnel.
+                 * @param ipAddress Numerical IP address of the subscriber.
+                 */
+                void installSNDCPRoute(uint32_t ipAddress);
             };
         } // namespace packetdata
     } // namespace callhandler

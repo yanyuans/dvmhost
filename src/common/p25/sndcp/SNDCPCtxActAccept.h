@@ -56,6 +56,10 @@ namespace p25
 
         public:
             /**
+             * @brief SNDCP Version
+             */
+            DECLARE_PROPERTY(uint8_t, version, Version);
+            /**
              * @brief Priority
              */
             DECLARE_PROPERTY(uint8_t, priority, Priority);

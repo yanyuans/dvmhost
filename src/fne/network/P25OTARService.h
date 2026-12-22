@@ -128,6 +128,19 @@ namespace network
          */
         void cacheUpstreamUKEK(uint32_t rsi, const p25::kmm::KeyItem& key, uint8_t algId, uint8_t keyLength);
 
+        /**
+         * @brief Starts a KMF-initiated rekey for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @returns bool True if the rekey request was accepted, otherwise false.
+         */
+        bool requestRekey(uint32_t rid);
+
+        /**
+         * @brief Clears the cached per-RSI active keyset so the next rekey re-reads
+         *        the active keyset state file.
+         */
+        void reloadKeysetState();
+
     private:
         /**
          * @brief Context for KMM message authentication.
@@ -165,6 +178,14 @@ namespace network
              */
             WAIT_REKEY_ACK,
             /**
+             * @brief Waiting for the changeover response before completing rekey.
+             */
+            WAIT_CHANGEOVER_RSP,
+            /**
+             * @brief Waiting for the Change-RSI response that completes a rekey request.
+             */
+            WAIT_COMPLETION_RSI_RSP,
+            /**
              * @brief Waiting for the Change-RSI response used to resynchronize MNs.
              */
             WAIT_CHANGE_RSI_RSP
@@ -180,6 +201,8 @@ namespace network
             uint16_t temporaryKId = 0U;                     //!< Temporary key ID used in the warm start transaction.
             uint16_t warmStartMN = 0U;                      //!< Message number for the warm start transaction.
             uint64_t deadline = 0U;                         //!< Deadline for the warm start transaction.
+            std::vector<uint8_t> warmStartFrame;            //!< Encoded Warm-Start KMM frame (without DLI preamble).
+            uint8_t warmStartRetries = 0U;                  //!< Warm-Start retransmissions already sent.
             bool dataLinkIndependent = false;               //!< Indicates if the warm start transaction is data link independent.
             bool hasDLIEndpoint = false;                    //!< Indicates if the warm start transaction has a data link independent endpoint.
             sockaddr_storage dliAddress{};                  //!< Address of the data link independent endpoint.
@@ -187,9 +210,34 @@ namespace network
             std::array<uint8_t, P25DEF::MAX_ENC_KEY_LENGTH_BYTES> temporaryTEK{}; //!< Temporary TEK used in the warm start transaction.
             std::vector<uint16_t> permittedFinalKIds;       //!< Permitted final key IDs for the warm start transaction.
             std::vector<uint16_t> pendingRekeyMNs;          //!< Pending rekey message numbers for the warm start transaction.
+            std::vector<uint8_t> changeoverFrame;           //!< Encoded Changeover Command KMM for retransmission.
+            uint16_t changeoverMN = 0U;                     //!< Message number of the Changeover Command.
+            uint8_t changeoverRetries = 0U;                 //!< Changeover retransmissions already sent.
+            bool changeoverEncrypted = false;               //!< Indicates the Changeover Command needs outer encryption.
+            uint8_t changeoverAlgId = 0U;                   //!< Outer encryption algorithm for the Changeover Command.
+            uint16_t changeoverKId = 0U;                    //!< Outer encryption key ID for the Changeover Command.
             uint16_t changeRsiCommandMN = 0U;               //!< Header MN used by the Change-RSI command.
             uint16_t resynchronizedMN = 0U;                 //!< New initial inbound/outbound MN carried by Change-RSI.
             uint16_t changeRsiMACKId = 0U;                  //!< TEK used to authenticate the Change-RSI transaction.
+            uint8_t supersededKeysetId = 1U;                //!< Keyset being deactivated by this rekey.
+            uint8_t activeKeysetId = 2U;                    //!< Inactive keyset receiving the new keys.
+            bool kmfInitiated = false;                      //!< True when the KMF originated the DLI Warm-Start.
+        };
+
+        /**
+         * @brief Represents a KMF-initiated rekey waiting for the subscriber to reach a data channel.
+         * @ingroup fne_network
+         */
+        struct RemoteRekey {
+            uint32_t rsi = 0U;              //!< Subscriber RSI.
+            uint64_t deadline = 0U;         //!< Deadline for bringing the subscriber onto a data channel.
+            uint64_t nextPageAt = 0U;       //!< Timestamp of the next data page.
+            uint64_t dliDeadline = 0U;      //!< Deadline for the subscriber to initiate the DLI exchange.
+            uint64_t nextDliAttemptAt = 0U; //!< Timestamp of the next KMF-originated DLI Warm-Start.
+            uint8_t attempts = 0U;          //!< Data pages sent for this request.
+            uint8_t dliPages = 0U;          //!< Data pages sent while awaiting the DLI exchange.
+            uint8_t dliAttempts = 0U;       //!< DLI Warm-Starts sent for this request.
+            bool waitingForDli = false;     //!< True once a page has reached a data channel and a HELLO is awaited.
         };
 
         network::udp::Socket* m_socket;
@@ -218,6 +266,9 @@ namespace network
         mutable std::unordered_map<uint32_t, UpstreamKey> m_upstreamUKEKs;
         mutable std::mutex m_warmStartMutex;
         mutable std::unordered_map<uint32_t, WarmStartTransaction> m_warmStartTransactions;
+        std::unordered_map<uint32_t, RemoteRekey> m_remoteRekeys;
+        std::unordered_map<uint32_t, uint8_t> m_activeKeysetId;
+        std::unordered_map<uint32_t, uint8_t> m_pendingChangeoverKeyset;
 
         /** 
          * @brief Atomically reserves one or more outbound KMM message numbers. 
@@ -294,6 +345,12 @@ namespace network
         void eraseWarmStart(uint32_t rsi);
 
         /**
+         * @brief Advances KMF-initiated rekeys that are waiting for a data channel.
+         * @param now Current monotonic time in milliseconds.
+         */
+        void clockRemoteRekeys(uint64_t now);
+
+        /**
          * @brief Resolves the required outer-encryption context for a locally generated KMM response.
          * @param[in] data Encoded plaintext KMM response.
          * @param len Length of the encoded response.
@@ -347,7 +404,7 @@ namespace network
          */
         UInt8Array write_KMM_ChangeRSI_Command(uint32_t llId, uint32_t kmmRSI,
             uint16_t currentSUMN, uint16_t initialMN, uint32_t* payloadSize,
-            const KMMAuthContext& auth);
+            const KMMAuthContext& auth, bool completion = false);
 
         /**
          * @brief Helper used to return a Registration-Command KMM to the calling SU.

@@ -19,6 +19,24 @@ using namespace network;
 
 const std::chrono::seconds OPERATION_TIMEOUT(8U);
 
+/* Returns the pending-operation timeout for a given operation kind. */
+
+static std::chrono::seconds operationTimeout(SubscriberOperationStore::Kind kind)
+{
+    switch (kind) {
+    case SubscriberOperationStore::Kind::KMM_REKEY:
+    case SubscriberOperationStore::Kind::KMM_CHANGEOVER:
+    case SubscriberOperationStore::Kind::KMM_CHANGERSI:
+        // a warm-start OTAR exchange is several stop-and-wait KMM round trips
+        // and routinely runs for well over a minute
+        return std::chrono::seconds(150U);
+    default:
+        break;
+    }
+
+    return OPERATION_TIMEOUT;
+}
+
 // ---------------------------------------------------------------------------
 //  Public Class Members
 // ---------------------------------------------------------------------------
@@ -60,7 +78,7 @@ uint64_t SubscriberOperationStore::start(Protocol protocol, Kind kind, uint32_t 
 
     const uint64_t createdAt = unixMilliseconds();
     Operation operation { id, protocol, kind, State::PENDING, targetId, peerId, requestValue, 0U, createdAt, 0U };
-    m_operations.emplace(id, StoredOperation { operation, now + OPERATION_TIMEOUT, now + RESULT_RETENTION });
+    m_operations.emplace(id, StoredOperation { operation, now + operationTimeout(kind), now + RESULT_RETENTION });
     return id;
 }
 
@@ -110,7 +128,7 @@ uint64_t SubscriberOperationStore::oneShot(Protocol protocol, Kind kind, uint32_
 
     const uint64_t createdAt = unixMilliseconds();
     Operation operation { id, protocol, kind, State::SUCCEEDED, targetId, peerId, requestValue, resultValue, createdAt, createdAt };
-    m_operations.emplace(id, StoredOperation { operation, now + OPERATION_TIMEOUT, now + RESULT_RETENTION });
+    m_operations.emplace(id, StoredOperation { operation, now + operationTimeout(kind), now + RESULT_RETENTION });
     return id;
 }
 

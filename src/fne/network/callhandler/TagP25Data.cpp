@@ -1239,7 +1239,7 @@ void TagP25Data::write_TSDU_Call_Alrt(uint32_t peerId, uint32_t srcId, uint32_t 
     iosp->setSrcId(srcId);
     iosp->setDstId(dstId);
 
-    LogInfoEx(LOG_P25, P25_TSDU_STR ", %s, srcId = %u, dstId = %u, txMult = %u", iosp->toString().c_str(), srcId, dstId);
+    LogInfoEx(LOG_P25, P25_TSDU_STR ", %s, srcId = %u, dstId = %u", iosp->toString().c_str(), srcId, dstId);
 
     write_TSDU(peerId, iosp.get());
 }
@@ -1488,6 +1488,22 @@ bool TagP25Data::processTSDUFrom(uint8_t* buffer, uint32_t peerId, uint8_t duid)
                     m_network->subscriberOperations().addP25Status(iosp->getSrcId(), peerId, iosp->getStatus());
                 }
                 break;
+            case TSBKO::IOSP_CALL_ALRT:
+                {
+                    // the local control channel repeats page requests for units on its own site,
+                    // so only relay the request when the target unit is registered on another peer;
+                    // when the route is unknown, let the peer repeat deliver the request
+                    lc::tsbk::IOSP_CALL_ALRT* iosp = static_cast<lc::tsbk::IOSP_CALL_ALRT*>(tsbk.get());
+                    const uint32_t targetPeerId = m_network->findPeerUnitReg(iosp->getDstId());
+
+                    if (targetPeerId > 0U) {
+                        if (targetPeerId != peerId) {
+                            write_TSDU_Call_Alrt(targetPeerId, iosp->getSrcId(), iosp->getDstId());
+                        }
+                        return false;
+                    }
+                }
+                break;
             case TSBKO::IOSP_ACK_RSP:
                 {
                     lc::tsbk::IOSP_ACK_RSP* iosp = static_cast<lc::tsbk::IOSP_ACK_RSP*>(tsbk.get());
@@ -1502,6 +1518,16 @@ bool TagP25Data::processTSDUFrom(uint8_t* buffer, uint32_t peerId, uint8_t duid)
                     if (iosp->getService() == TSBKO::IOSP_CALL_ALRT) {
                         m_network->subscriberOperations().oneShot(SubscriberOperationStore::Protocol::P25,
                             SubscriberOperationStore::Kind::CALL_ALERT_ACK, iosp->getSrcId(), peerId, 0U, iosp->getDstId());
+
+                        // acknowledgements are not repeated by the control channel, relay the acknowledgement
+                        // back to the unit that requested the page even when it is on the same peer
+                        const uint32_t targetPeerId = m_network->findPeerUnitReg(iosp->getDstId());
+                        if (targetPeerId > 0U) {
+                            write_TSDU(targetPeerId, iosp);
+                            return false;
+                        }
+
+                        // route unknown; fall through and let the peer repeat deliver the acknowledgement
                     }
                 }
                 break;

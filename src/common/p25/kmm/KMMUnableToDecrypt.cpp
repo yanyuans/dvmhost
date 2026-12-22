@@ -98,18 +98,27 @@ bool KMMUnableToDecrypt::decode(const uint8_t* data)
         }
     }
 
-    uint8_t keyLength = data[16U + (m_bodyOffset + offset)];
-    m_key.keyFormat(data[18U + (m_bodyOffset + offset)]);
+    // the APX omits the optional key section entirely when the body format
+    // carries no key data; only parse it when the frame declares enough bytes
+    uint32_t keyOffset = 16U + (m_bodyOffset + offset);
+    if (m_messageFullLength <= keyOffset)
+        return true;
 
-    uint16_t sln = GET_UINT16(data, 19U + (m_bodyOffset + offset));
+    uint8_t keyLength = data[keyOffset];
+    m_key.keyFormat(data[keyOffset + 2U]);
+
+    uint16_t sln = GET_UINT16(data, keyOffset + 3U);
     m_key.sln(sln);
 
-    uint16_t kId = GET_UINT16(data, 21U + (m_bodyOffset + offset));
+    uint16_t kId = GET_UINT16(data, keyOffset + 5U);
     m_key.kId(kId);
 
-    DECLARE_UINT8_ARRAY(keyPayload, keyLength);
+    if (keyLength == 0U || keyLength > 32U || (keyOffset + 7U + keyLength) > m_messageFullLength)
+        return true;
 
-    ::memcpy(keyPayload, data + (23U + (m_bodyOffset + offset)), keyLength);
+    uint8_t keyPayload[33U];
+    ::memset(keyPayload, 0x00U, sizeof(keyPayload));
+    ::memcpy(keyPayload, data + keyOffset + 7U, keyLength);
     m_key.setKey(keyPayload, keyLength);
 
     return true;

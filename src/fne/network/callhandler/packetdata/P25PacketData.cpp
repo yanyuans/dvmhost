@@ -37,10 +37,16 @@ using namespace p25::sndcp;
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <utility>
 
 #if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <netinet/ip.h>
 #endif // !defined(_WIN32)
 
@@ -51,22 +57,22 @@ using namespace p25::sndcp;
 const uint8_t DATA_CALL_COLL_TIMEOUT = 60U;
 const uint8_t MAX_PKT_RETRY_CNT = 2U;
 
-const uint32_t INTERPACKET_DELAY = 100U; // milliseconds
+const uint32_t INTERPACKET_DELAY = 500U; // milliseconds
 const uint32_t ARP_RETRY_MS = 5000U; // milliseconds
 const uint32_t SUBSCRIBER_READY_RETRY_MS = 1000U; // milliseconds
 const uint32_t CONVENTIONAL_LOCATION_MAX_AGE_MS = 300000U; // 5 minutes
 
 // trunked (SNDCP) downlink paging; kept shorter than the 10 second Ready Timer in the
 // context accept, after which the SU returns to the control channel
-const uint32_t SNDCP_ON_CHANNEL_MS = 8000U;     // milliseconds an SU is taken to stay on the data channel
+const uint32_t SNDCP_ON_CHANNEL_MS = 60000U;    // milliseconds an SU is taken to stay on the data channel
 const uint32_t SNDCP_PDCH_SETTLE_MS = 1200U;    // milliseconds from a grant to the first outbound PDU
 const uint32_t SNDCP_PAGE_RETRY_MS = 4000U;     // milliseconds between data pages (an SU answers in about 3 seconds)
 const uint32_t SNDCP_PAGE_HOLD_MS = 200U;       // milliseconds between checks while a page is outstanding
 const uint8_t SNDCP_PAGE_MAX = 4U;              // data pages sent before the packet is dropped
 
 // trunked (SNDCP) confirmed downlink retransmission
-const uint32_t SNDCP_LLC_ACK_TIMEOUT_MS = 4500U;    // milliseconds to wait for the link-layer ACK (seen up to 3.1 seconds)
-const uint8_t SNDCP_LLC_RETX_MAX = 2U;              // retransmissions before the PDU is given up on
+const uint32_t SNDCP_LLC_ACK_TIMEOUT_MS = 5000U;    // milliseconds to wait for the link-layer ACK (APX slow ACK / KMM)
+const uint8_t SNDCP_LLC_RETX_MAX = 3U;              // retransmissions before the PDU is given up on
 const uint32_t SNDCP_LLC_RESEND_STUCK_MS = 30000U;  // milliseconds a queued retransmission may wait to leave
 
 // ---------------------------------------------------------------------------
@@ -538,6 +544,72 @@ bool P25PacketData::write_PDU_KMM(const uint8_t* data, uint32_t len, uint32_t ll
     return dispatchUserFrameToFNE(dataHeader, false, auxiliaryES, pduUserData);
 }
 
+/* Pages an idle subscriber on its control channel to bring it onto a data channel. */
+
+bool P25PacketData::pageSubscriber(uint32_t llId, uint8_t nsapi)
+{
+    if (llId == 0U || llId == WUID_ALL)
+        return false;
+
+    uint32_t ccPeerId = 0U;
+    {
+        std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+        auto it = m_sndcpContexts.find(llId);
+        if (it != m_sndcpContexts.end()) {
+            ccPeerId = it->second.ccPeerId;
+            if (nsapi == 0U)
+                nsapi = it->second.nsapi;
+        }
+    }
+
+    if (ccPeerId == 0U)
+        ccPeerId = m_network->findPeerUnitReg(llId);
+
+    if (ccPeerId == 0U) {
+        LogWarning(LOG_P25, P25_PDU_STR ", no control channel known to page subscriber for remote key delivery, llId = %u", llId);
+        return false;
+    }
+
+    std::unique_ptr<lc::tsbk::OSP_SNDCP_DATA_PAGE_REQ> osp = std::make_unique<lc::tsbk::OSP_SNDCP_DATA_PAGE_REQ>();
+    osp->setMFId(MFG_STANDARD);
+    osp->setSrcId(WUID_FNE);
+    osp->setDstId(llId);
+    osp->setDataServiceOptions(nsapi & 0x0FU);
+    m_tag->write_TSDU(ccPeerId, osp.get());
+
+    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP data page for remote key delivery, llId = %u, nsapi = %u, peer = %u", llId, nsapi, ccPeerId);
+    return true;
+}
+
+/* Determines whether a subscriber is on a data channel and can receive a downlink PDU. */
+
+bool P25PacketData::subscriberReadyForDownlink(uint32_t llId)
+{
+    uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    uint32_t vcPeerId = 0U;
+
+    {
+        std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+        auto it = m_sndcpContexts.find(llId);
+        if (it == m_sndcpContexts.end())
+            return false;
+        if (now > it->second.onChannelUntil)
+            return false;
+        if (now < it->second.grantedAt + SNDCP_PDCH_SETTLE_MS)
+            return false;
+        vcPeerId = it->second.vcPeerId;
+    }
+
+    if (vcPeerId == 0U)
+        return false;
+
+    ConventionalLocation location;
+    location.peerId = vcPeerId;
+    location.lastSeen = now;
+    m_locationRegistry.updateConventional(llId, location);
+    return true;
+}
+
 /* Updates the timer by the passed number of milliseconds. */
 
 void P25PacketData::clock(uint32_t ms)
@@ -877,8 +949,27 @@ void P25PacketData::processSNDCPDownlinkAck(uint32_t llId, uint8_t ns)
 {
     std::lock_guard<std::mutex> guard(m_sndcpPendingLock);
     auto it = m_sndcpPending.find(llId);
-    if (it != m_sndcpPending.end() && it->second.ns == ns)
+    if (it != m_sndcpPending.end()) {
+        // stop-and-wait leaves at most one confirmed downlink outstanding per SU;
+        // the APX reports its own send sequence in this status byte instead of the
+        // N(S) of the downlink, so the ACK itself clears the pending record
+        if (it->second.ns != ns) {
+            LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP downlink ACK status differs from N(S), accepting ACK, llId = %u, pendingN = %u, ackStatus = %u",
+                llId, uint32_t(it->second.ns), uint32_t(ns));
+        }
         m_sndcpPending.erase(it);
+    }
+}
+
+/* Clears any pending confirmed downlink and marks the subscriber ready. */
+
+void P25PacketData::acknowledgeSNDCPDownlink(uint32_t llId)
+{
+    if (llId == 0U || llId == WUID_ALL)
+        return;
+
+    clearSNDCPPendingAck(llId);
+    m_dataLinkManager.setReady(llId, true);
 }
 
 /* Helper to retransmit, or give up on, downlinks that were not acknowledged. */
@@ -1298,7 +1389,11 @@ void P25PacketData::dispatch(uint32_t peerId)
 
         // if this was transported as encrypted user data with auxiliary ES,
         // the KMM appears as UNENC_KMM via EXSAP but is still encrypted
-        if (status->assembler.getAuxiliaryES() && status->assembler.dataHeader.getSAP() == PDUSAP::ENC_USER_DATA) {
+        // OTAR_ENC_KMM_AUXES_FIX: encrypted KMM may be carried with SAP=ENC_KMM or
+        // ENC_USER_DATA; when the PDU carries Auxiliary ES metadata, use it for both.
+        if (status->assembler.getAuxiliaryES() &&
+            (status->assembler.dataHeader.getSAP() == PDUSAP::ENC_USER_DATA ||
+             status->assembler.dataHeader.getSAP() == PDUSAP::ENC_KMM)) {
             algId = status->assembler.dataHeader.getAlgId();
             kId = status->assembler.dataHeader.getKId();
             status->assembler.dataHeader.getMI(mi);
@@ -1496,8 +1591,49 @@ bool P25PacketData::processSNDCPUserData(RxStatus* status, uint32_t peerId)
         std::lock_guard<std::mutex> guard(m_sndcpContextLock);
         auto it = m_sndcpContexts.find(llId);
         if (it == m_sndcpContexts.end() || !it->second.active || it->second.nsapi != nsapi) {
-            LogWarning(LOG_P25, P25_PDU_STR ", SNDCP user data without an active matching context, llId = %u, nsapi = %u", llId, nsapi);
-            return false;
+            bool recovered = false;
+            if (status->pduUserDataLength >= 22U && ((status->pduUserData[2U] >> 4) & 0x0FU) == 4U) {
+                const uint32_t srcIP = (uint32_t(status->pduUserData[14U]) << 24) |
+                    (uint32_t(status->pduUserData[15U]) << 16) |
+                    (uint32_t(status->pduUserData[16U]) << 8) |
+                    uint32_t(status->pduUserData[17U]);
+                lookups::RadioId rid = m_network->m_ridLookup->find(llId);
+                const bool provisioned = !rid.radioDefault() && rid.radioEnabled();
+                bool addressValid = (srcIP >= m_network->m_sndcpStartAddr && srcIP <= m_network->m_sndcpEndAddr);
+                DataBindingOrigin origin = DataBindingOrigin::SNDCP_DYNAMIC;
+                if (provisioned && !rid.radioIPAddress().empty() && __IP_FROM_STR(rid.radioIPAddress()) == srcIP) {
+                    addressValid = true;
+                    origin = DataBindingOrigin::SNDCP_STATIC;
+                }
+                const IPBinding* owner = m_bindingRegistry.findByIPAddress(srcIP);
+                if (provisioned && addressValid && (owner == nullptr || owner->link.llId == llId)) {
+                    IPBinding binding;
+                    binding.link.llId = llId;
+                    binding.ipAddress = srcIP;
+                    binding.accessMode = DataAccessMode::TRUNKED;
+                    binding.convergenceMode = DataConvergenceMode::SNDCP;
+                    binding.origin = origin;
+                    binding.nsapi = nsapi;
+                    binding.hasNSAPI = true;
+                    binding.authorized = true;
+                    if (m_bindingRegistry.upsert(binding)) {
+                        SNDCPContext& ctx = m_sndcpContexts[llId];
+                        ctx.active = true;
+                        ctx.nsapi = nsapi;
+                        m_neighborCache.observe(llId, srcIP);
+                        installSNDCPRoute(srcIP);
+                        m_dataLinkManager.setReady(llId, true);
+                        it = m_sndcpContexts.find(llId);
+                        recovered = true;
+                        LogWarning(LOG_P25, P25_PDU_STR ", recovered SNDCP context after restart, llId = %u, nsapi = %u, ipAddr = %s",
+                            llId, nsapi, __IP_FROM_UINT(srcIP).c_str());
+                    }
+                }
+            }
+            if (!recovered) {
+                LogWarning(LOG_P25, P25_PDU_STR ", SNDCP user data without an active matching context, llId = %u, nsapi = %u", llId, nsapi);
+                return false;
+            }
         }
 
         it->second.vcPeerId = peerId;
@@ -1548,6 +1684,7 @@ bool P25PacketData::commitSNDCPActivation(DataHeader& responseHeader, uint8_t* r
     }
 
     m_neighborCache.observe(llId, ipAddress);
+    installSNDCPRoute(ipAddress);
     m_dataLinkManager.setReady(llId, true);
 
     // scope is intentional
@@ -1657,7 +1794,10 @@ bool P25PacketData::processSNDCPControl(RxStatus* status)
         case SNDCP_PDUType::ACT_TDS_CTX:
         {
             SNDCPCtxActRequest* isp = static_cast<SNDCPCtxActRequest*>(packet.get());
-            LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context activation request, llId = %u, nsapi = %u, ipAddr = %s, nat = $%02X, dsut = $%02X, mdpco = $%02X", llId,
+            const uint8_t sndcpVersion = isp->getSNDCPVersion();
+            const uint32_t acceptLength = (sndcpVersion >= 3U) ? 22U : ((sndcpVersion == 2U) ? 15U : 13U);
+            const uint8_t acceptMtu = (sndcpVersion >= 3U) ? 4U : SNDCP_MTU_510;
+            LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context activation request, llId = %u, version = %u, nsapi = %u, ipAddr = %s, nat = $%02X, dsut = $%02X, mdpco = $%02X", llId, sndcpVersion,
                 isp->getNSAPI(), __IP_FROM_UINT(isp->getIPAddress()).c_str(), isp->getNAT(), isp->getDSUT(), isp->getMDPCO());
 
             // the request is a confirmed PDU and needs its own ACK; the accept or reject
@@ -1735,13 +1875,14 @@ bool P25PacketData::processSNDCPControl(RxStatus* status)
                     ::memset(txPduUserData, 0x00U, P25_MAX_PDU_BLOCKS * P25_PDU_UNCONFIRMED_LENGTH_BYTES);
 
                     std::unique_ptr<SNDCPCtxActAccept> osp = std::make_unique<SNDCPCtxActAccept>();
+                    osp->setVersion(sndcpVersion);
                     osp->setNSAPI(isp->getNSAPI());
                     osp->setPriority(4U);
                     osp->setReadyTimer(SNDCPReadyTimer::TEN_SECONDS);
                     osp->setStandbyTimer(SNDCPStandbyTimer::FOUR_HOURS);
                     osp->setNAT(SNDCPNAT::IPV4_STATIC_ADDR);
                     osp->setIPAddress(staticIP);
-                    osp->setMTU(SNDCP_MTU_510);
+                    osp->setMTU(acceptMtu);
                     osp->setMDPCO(isp->getMDPCO());
                     osp->encode(txPduUserData);
 
@@ -1753,13 +1894,16 @@ bool P25PacketData::processSNDCPControl(RxStatus* status)
                     rspHeader.setSAP(PDUSAP::SNDCP_CTRL_DATA);
                     rspHeader.setLLId(llId);
                     rspHeader.setBlocksToFollow(1U);
-                    rspHeader.calculateLength(13U);
+                    rspHeader.calculateLength(acceptLength);
 
                     // dispatch the activation response before publishing the accepted context
                     if (!commitSNDCPActivation(rspHeader, txPduUserData, llId, isp->getNSAPI(), staticIP, DataBindingOrigin::SNDCP_STATIC))
                         return false;
 
-                    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context activation accept, llId = %u, ipAddr = %s (static)", 
+                    // remember the data channel peer so downlink PDUs (e.g. remote rekey) can be routed
+                    touchSNDCPContext(llId, status->peerId);
+
+                    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context activation accept, llId = %u, ipAddr = %s (static)",
                         llId, __IP_FROM_UINT(staticIP).c_str());
                 }
                 break;
@@ -1799,13 +1943,14 @@ bool P25PacketData::processSNDCPControl(RxStatus* status)
                     ::memset(txPduUserData, 0x00U, P25_MAX_PDU_BLOCKS * P25_PDU_UNCONFIRMED_LENGTH_BYTES);
 
                     std::unique_ptr<SNDCPCtxActAccept> osp = std::make_unique<SNDCPCtxActAccept>();
+                    osp->setVersion(sndcpVersion);
                     osp->setNSAPI(isp->getNSAPI());
                     osp->setPriority(4U);
                     osp->setReadyTimer(SNDCPReadyTimer::TEN_SECONDS);
                     osp->setStandbyTimer(SNDCPStandbyTimer::FOUR_HOURS);
                     osp->setNAT(SNDCPNAT::IPV4_DYN_ADDR);
                     osp->setIPAddress(dynamicIP);
-                    osp->setMTU(SNDCP_MTU_510);
+                    osp->setMTU(acceptMtu);
                     osp->setMDPCO(isp->getMDPCO());
                     osp->encode(txPduUserData);
 
@@ -1817,13 +1962,16 @@ bool P25PacketData::processSNDCPControl(RxStatus* status)
                     rspHeader.setSAP(PDUSAP::SNDCP_CTRL_DATA);
                     rspHeader.setLLId(llId);
                     rspHeader.setBlocksToFollow(1U);
-                    rspHeader.calculateLength(13U);
+                    rspHeader.calculateLength(acceptLength);
 
                     // dispatch the activation response before publishing the accepted context
                     if (!commitSNDCPActivation(rspHeader, txPduUserData, llId, isp->getNSAPI(), dynamicIP, DataBindingOrigin::SNDCP_DYNAMIC))
                         return false;
 
-                    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context activation accept, llId = %u, ipAddr = %s (dynamic)", 
+                    // remember the data channel peer so downlink PDUs (e.g. remote rekey) can be routed
+                    touchSNDCPContext(llId, status->peerId);
+
+                    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context activation accept, llId = %u, ipAddr = %s (dynamic)",
                         llId, __IP_FROM_UINT(dynamicIP).c_str());
                 }
                 break;
@@ -2078,8 +2226,10 @@ uint32_t P25PacketData::getIPAddress(uint32_t llId)
     lookups::RadioId rid = m_network->m_ridLookup->find(llId);
     if (!rid.radioDefault() && rid.radioEnabled() && !rid.radioIPAddress().empty()) {
         uint32_t ipAddr = __IP_FROM_STR(rid.radioIPAddress());
-        if (ipAddr != 0U && m_conventionalDataService.installStatic(llId, ipAddr))
+        if (ipAddr != 0U && m_conventionalDataService.installStatic(llId, ipAddr)) {
+            installSNDCPRoute(ipAddr);
             return ipAddr;
+        }
     }
 
     return 0U;
@@ -2108,8 +2258,10 @@ uint32_t P25PacketData::getLLIdAddress(uint32_t addr)
         return false; 
     });
     if (it != ridTable.end()) {
-        if (m_conventionalDataService.installStatic(it->first, addr))
+        if (m_conventionalDataService.installStatic(it->first, addr)) {
+            installSNDCPRoute(addr);
             return it->first;
+        }
     }
 
     return 0U;
@@ -2167,5 +2319,76 @@ uint32_t P25PacketData::allocateIPAddress(uint32_t llId)
     LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP allocated dynamic IP %s to llId = %u (pool: %s - %s)", 
         __IP_FROM_UINT(allocatedIP).c_str(), llId, __IP_FROM_UINT(m_network->m_sndcpStartAddr).c_str(), __IP_FROM_UINT(m_network->m_sndcpEndAddr).c_str());
 
+    installSNDCPRoute(allocatedIP);
+
     return allocatedIP;
+}
+
+/* Helper to add the host route for a subscriber SNDCP address through the virtual tunnel. */
+
+void P25PacketData::installSNDCPRoute(uint32_t ipAddress)
+{
+#if !defined(_WIN32)
+    if (ipAddress == 0U || m_network == nullptr || m_network->m_host == nullptr ||
+        !m_network->m_host->m_vtunEnabled || m_network->m_host->m_tun == nullptr) {
+        return;
+    }
+
+    yaml::Node vtunConf = m_network->m_host->m_conf["vtun"];
+    std::string vtunName = vtunConf["interfaceName"].as<std::string>("fne0");
+    if (vtunName.empty() || vtunName.size() > IFNAMSIZ - 1) {
+        LogWarning(LOG_P25, P25_PDU_STR ", refusing SNDCP route install, invalid tunnel interface name");
+        return;
+    }
+    for (char c : vtunName) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) {
+            LogWarning(LOG_P25, P25_PDU_STR ", refusing SNDCP route install, invalid tunnel interface name");
+            return;
+        }
+    }
+
+    // replies to the subscriber must leave from the local address on the subnet the
+    // subscriber believes it is attached to, which is the FNE address it relays through
+    std::string srcAddress;
+    struct ifaddrs* ifaList = nullptr;
+    if (::getifaddrs(&ifaList) == 0) {
+        for (struct ifaddrs* ifa = ifaList; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (ifa->ifa_addr == nullptr || ifa->ifa_netmask == nullptr)
+                continue;
+            if (ifa->ifa_addr->sa_family != AF_INET)
+                continue;
+            if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0)
+                continue;
+            uint32_t ifAddr = ntohl(reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_addr)->sin_addr.s_addr);
+            uint32_t ifMask = ntohl(reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_netmask)->sin_addr.s_addr);
+            if (ifMask == 0U || (ipAddress & ifMask) != (ifAddr & ifMask))
+                continue;
+            if (std::string(ifa->ifa_name) == vtunName && !srcAddress.empty())
+                continue;
+            struct in_addr addr;
+            addr.s_addr = htonl(ifAddr);
+            char buf[INET_ADDRSTRLEN];
+            if (::inet_ntop(AF_INET, &addr, buf, sizeof(buf)) != nullptr) {
+                srcAddress = buf;
+                if (std::string(ifa->ifa_name) != vtunName)
+                    break;
+            }
+        }
+        ::freeifaddrs(ifaList);
+    }
+
+    std::string cmd = "/usr/sbin/ip route replace " + __IP_FROM_UINT(ipAddress) + "/32 dev " + vtunName;
+    if (!srcAddress.empty())
+        cmd += " src " + srcAddress;
+    cmd += " > /dev/null 2>&1";
+
+    int rc = ::system(cmd.c_str());
+    if (rc != 0) {
+        LogWarning(LOG_P25, P25_PDU_STR ", failed to install SNDCP route %s/32 dev %s (rc = %d)",
+            __IP_FROM_UINT(ipAddress).c_str(), vtunName.c_str(), rc);
+    } else {
+        LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP route %s/32 dev %s%s%s", __IP_FROM_UINT(ipAddress).c_str(),
+            vtunName.c_str(), srcAddress.empty() ? "" : " src ", srcAddress.c_str());
+    }
+#endif // !defined(_WIN32)
 }

@@ -16,6 +16,7 @@
 #include "common/Utils.h"
 #include "fne/network/callhandler/TagDMRData.h"
 #include "fne/network/callhandler/TagP25Data.h"
+#include "fne/network/P25OTARService.h"
 #include "fne/network/SpanningTree.h"
 #include "fne/restapi/RESTAPI.h"
 #include "HostFNE.h"
@@ -714,6 +715,7 @@ void RESTAPI::initializeEndpoints()
     m_dispatcher.match(FNE_GET_RELOAD_RIDS).get(REST_API_BIND(RESTAPI::restAPI_GetReloadRIDs, this));
     m_dispatcher.match(FNE_GET_RELOAD_PEERLIST).get(REST_API_BIND(RESTAPI::restAPI_GetReloadPeerList, this));
     m_dispatcher.match(FNE_GET_RELOAD_CRYPTO).get(REST_API_BIND(RESTAPI::restAPI_GetReloadCrypto, this));
+    m_dispatcher.match(FNE_GET_RELOAD_KEYSETS).get(REST_API_BIND(RESTAPI::restAPI_GetReloadKeysets, this));
 
     m_dispatcher.match(FNE_GET_STATS).get(REST_API_BIND(RESTAPI::restAPI_GetStats, this));
     m_dispatcher.match(FNE_GET_HEALTH).get(REST_API_BIND(RESTAPI::restAPI_GetHealth, this));
@@ -740,6 +742,7 @@ void RESTAPI::initializeEndpoints()
     */
 
     m_dispatcher.match(PUT_P25_RID).put(REST_API_BIND(RESTAPI::restAPI_PutP25RID, this));
+    m_dispatcher.match(FNE_PUT_P25_KMF_REKEY).put(REST_API_BIND(RESTAPI::restAPI_PutP25KmfRekey, this));
     m_dispatcher.match(FNE_GET_P25_RID_STATUS, true).get(REST_API_BIND(RESTAPI::restAPI_GetP25RIDStatus, this));
 }
 
@@ -2055,6 +2058,24 @@ void RESTAPI::restAPI_GetReloadCrypto(const HTTPPayload& request, HTTPPayload& r
     reply.payload(response);
 }
 
+/* REST API endpoint; implements get reload active keyset cache request. */
+
+void RESTAPI::restAPI_GetReloadKeysets(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+
+    if (m_network != nullptr && m_network->m_p25OTARService != nullptr) {
+        m_network->m_p25OTARService->reloadKeysetState();
+    }
+
+    reply.payload(response);
+}
+
 /* REST API endpoint; implements get statistics request. */
 
 void RESTAPI::restAPI_GetStats(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
@@ -2934,8 +2955,10 @@ void RESTAPI::restAPI_PutP25RID(const HTTPPayload& request, HTTPPayload& reply, 
     const std::string command = req["command"].get<std::string>();
 
     if (::strtolower(command) == RID_CMD_PAGE) {
+        // determine the peer ID to use for this operation, either the provided peer ID or the one registered for the destination ID
+        const uint32_t operationPeerId = peerId != 0U ? peerId : m_network->findPeerUnitReg(dstId);
         errorPayload(reply, "OK", HTTPPayload::OK);
-        m_network->m_tagP25->write_TSDU_Call_Alrt(peerId, WUID_FNE, dstId);
+        m_network->m_tagP25->write_TSDU_Call_Alrt(operationPeerId, WUID_FNE, dstId);
     }
     else if (::strtolower(command) == RID_CMD_CHECK) {
         // determine the peer ID to use for this operation, either the provided peer ID or the one registered for the destination ID
@@ -3084,6 +3107,43 @@ void RESTAPI::restAPI_PutP25RID(const HTTPPayload& request, HTTPPayload& reply, 
         errorPayload(reply, "invalid command");
         return;
     }
+}
+
+/* REST API endpoint; implements remote KMF rekey request. */
+
+void RESTAPI::restAPI_PutP25KmfRekey(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    json::object req = json::object();
+    if (!parseRequestBody(request, reply, req)) {
+        return;
+    }
+
+    if (!req["rid"].is<uint32_t>()) {
+        errorPayload(reply, "rid was not a valid integer");
+        return;
+    }
+
+    const uint32_t rid = req["rid"].get<uint32_t>();
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    if (!m_network->m_p25OTARService->requestRekey(rid)) {
+        errorPayload(reply, "unable to start remote rekey for the specified RID");
+        return;
+    }
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    response["rid"].set<uint32_t>(rid);
+    response["state"].set<std::string>("pending");
+    reply.payload(response);
 }
 
 /* REST API endpoint; retrieves a subscriber operation. */

@@ -29,10 +29,16 @@ using namespace p25::kmm;
 
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
 #include <random>
+
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
 
 #if defined(ENABLE_SSL)
 #include <openssl/rand.h>
@@ -59,7 +65,32 @@ using namespace p25::kmm;
 // from 5 through 90 seconds (5-second default) - Harris subscribers can require
 // more than the default to originate the encrypted Warm-Start acknowledgment so we
 // set 10 seconds as the timeout value
-#define WARM_START_TIMEOUT_MS 10000U
+#define WARM_START_TIMEOUT_MS 60000U
+// A missed Warm-Start acknowledgment must be retried with the same temporary
+// TEK; never fall through to a Rekey Command the SU cannot decrypt.
+#define CHANGEOVER_RETRY_TIMEOUT_MS 15000U
+#define CHANGEOVER_MAX_RETRIES 3U
+
+// KMF-initiated rekey waits for an idle subscriber to be paged onto a data channel.
+// The APX7000 does not accept a Warm-Start Command over a PDU (SAP $28) data call --
+// it answers OSP NACK "packet undeliverable" -- so once the subscriber has been paged
+// onto a data channel the exchange must be completed by the subscriber's own
+// data-link-independent (UDP) HELLO, exactly as it is for a radio-initiated rekey.
+#define REMOTE_REKEY_TIMEOUT_MS 90000U
+#define REMOTE_REKEY_PAGE_INTERVAL_MS 4000U
+#define REMOTE_REKEY_MAX_PAGES 18U
+// how long to wait for the subscriber to originate a DLI HELLO after the page
+#define REMOTE_REKEY_DLI_WAIT_MS 600000U
+// KMF-initiated DLI commands are sent to the subscriber's DLI (IP) server port;
+// 49644 is the Motorola DLI/IP default (the KFDtool DLI-IP default as well)
+#define REMOTE_REKEY_DLI_PORT 49644U
+// retry interval and cap for KMF-originated DLI Warm-Start commands
+#define REMOTE_REKEY_DLI_ATTEMPT_INTERVAL_MS 90000U
+#define REMOTE_REKEY_DLI_MAX_ATTEMPTS 6U
+// while waiting, nudge a subscriber that has fallen off the data channel no more
+// often than this (and at most REMOTE_REKEY_DLI_MAX_PAGES additional times)
+#define REMOTE_REKEY_DLI_PAGE_INTERVAL_MS 60000U
+#define REMOTE_REKEY_DLI_MAX_PAGES 10U
 
 // ---------------------------------------------------------------------------
 //  Global Functions
@@ -330,6 +361,20 @@ bool P25OTARService::processDLD(const uint8_t* data, uint32_t len, uint32_t llId
         return false;
     }
 
+    // remember the outer encryption context so an unanswered Changeover
+    // can be retransmitted in the same form
+    if (responseEncrypted && payloadSize >= 10U && pduUserData[0U] == KMM_MessageType::CHANGEOVER_CMD) {
+        const uint32_t changeoverRsi = GET_UINT24(pduUserData.get(), 4U);
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto changeover = m_warmStartTransactions.find(changeoverRsi);
+        if (changeover != m_warmStartTransactions.end() &&
+            changeover->second.state == WarmStartState::WAIT_CHANGEOVER_RSP) {
+            changeover->second.changeoverEncrypted = true;
+            changeover->second.changeoverAlgId = resolvedAlgoId;
+            changeover->second.changeoverKId = resolvedKId;
+        }
+    }
+
     // complete the inbound confirmed-delivery transaction before starting the
     // independent outbound KMM transaction -- the SU is still in stop-and-wait
     // for this N(R) and may discard an RK3 transmitted ahead of it
@@ -399,12 +444,264 @@ bool P25OTARService::processDLD(const uint8_t* data, uint32_t len, uint32_t llId
     return true;
 }
 
+/* Starts a KMF-initiated rekey for a subscriber. */
+
+bool P25OTARService::requestRekey(uint32_t rid)
+{
+    if (m_network == nullptr || m_packetData == nullptr)
+        return false;
+
+    if (!m_network->m_kmfServicesEnabled) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey rejected; KMF services are not enabled");
+        return false;
+    }
+
+    if (!m_network->m_kmfWarmStart) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey rejected; Warm Start is disabled");
+        return false;
+    }
+
+    lookups::RadioId ridEntry = m_network->m_ridLookup->find(rid);
+    if (ridEntry.radioDefault()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey rejected; RID %u has no key policy entry", rid);
+        return false;
+    }
+    if (!ridEntry.radioEnabled()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey rejected; RID %u disabled", rid);
+        return false;
+    }
+    if (!ridEntry.canRekey()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey rejected; RID %u not rekeyable", rid);
+        return false;
+    }
+
+    EKCKeyItem keyItem = resolveUKEK(rid);
+    if (keyItem.isInvalid()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey rejected; no UKEK found for RID %u", rid);
+        return false;
+    }
+
+    const uint64_t now = monotonicMilliseconds();
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    if (m_warmStartTransactions.find(rid) != m_warmStartTransactions.end() ||
+        m_remoteRekeys.find(rid) != m_remoteRekeys.end()) {
+        LogInfoEx(LOG_P25, P25_KMM_STR ", remote rekey already in progress, RID = %u", rid);
+        return false;
+    }
+
+    m_network->subscriberOperations().start(SubscriberOperationStore::Protocol::P25,
+        SubscriberOperationStore::Kind::KMM_REKEY, rid, 0U);
+
+    RemoteRekey entry = RemoteRekey();
+    entry.rsi = rid;
+    entry.deadline = now + REMOTE_REKEY_TIMEOUT_MS;
+    entry.nextPageAt = now;
+    m_remoteRekeys[rid] = entry;
+
+    LogInfoEx(LOG_P25, P25_KMM_STR ", remote rekey requested by KMF, RID = %u", rid);
+    return true;
+}
+
+/* Clears the cached active keyset for all RSI. */
+
+void P25OTARService::reloadKeysetState()
+{
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    m_activeKeysetId.clear();
+    m_pendingChangeoverKeyset.clear();
+    LogInfoEx(LOG_P25, P25_KMM_STR ", active keyset cache cleared");
+}
+
+/* Advances KMF-initiated rekeys that are waiting for a data channel. */
+
+void P25OTARService::clockRemoteRekeys(uint64_t now)
+{
+    if (m_packetData == nullptr)
+        return;
+
+    std::vector<uint32_t> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        pending.reserve(m_remoteRekeys.size());
+        for (const auto& entry : m_remoteRekeys)
+            pending.push_back(entry.first);
+    }
+
+    std::vector<uint32_t> page;
+    std::vector<uint32_t> startDli;
+    std::vector<uint32_t> waiting;
+    std::vector<uint32_t> expiredNoChannel;
+    std::vector<uint32_t> expiredNoDli;
+
+    for (uint32_t rid : pending) {
+        const bool ready = m_packetData->subscriberReadyForDownlink(rid);
+
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto it = m_remoteRekeys.find(rid);
+        if (it == m_remoteRekeys.end())
+            continue;
+
+        // a radio-initiated DLI exchange already in progress owns this rekey;
+        // drop the queued console request so it cannot interfere with it
+        if (!it->second.waitingForDli && m_warmStartTransactions.find(rid) != m_warmStartTransactions.end()) {
+            m_remoteRekeys.erase(it);
+            LogInfoEx(LOG_P25, P25_KMM_STR ", remote rekey request satisfied by an active DLI exchange, RID = %u", rid);
+            continue;
+        }
+
+        if (it->second.waitingForDli) {
+            if (now >= it->second.dliDeadline) {
+                expiredNoDli.push_back(rid);
+                m_remoteRekeys.erase(it);
+                continue;
+            }
+
+            const bool dliTransactionActive = m_warmStartTransactions.find(rid) != m_warmStartTransactions.end();
+
+            // once the transaction advances past the Warm-Start acknowledgment
+            // (REKEY_ACK, Changeover, Change-RSI) the rekey is being driven by
+            // the subscriber; the queued console request has been satisfied
+            if (dliTransactionActive) {
+                auto transaction = m_warmStartTransactions.find(rid);
+                if (transaction != m_warmStartTransactions.end() &&
+                    transaction->second.state != WarmStartState::WAIT_WARM_ACK) {
+                    m_remoteRekeys.erase(it);
+                    LogInfoEx(LOG_P25, P25_KMM_STR ", remote rekey exchange in progress, clearing queued request, RID = %u", rid);
+                    continue;
+                }
+            }
+
+            // an APX does not accept a Warm-Start Command over a PDU data call, so
+            // never fall back to write_PDU_KMM() here. Instead originate the DLI
+            // exchange ourselves by sending the Warm-Start to the subscriber's DLI
+            // (IP) port, and keep the passive HELLO path as a fallback.
+            if (ready) {
+                it->second.nextPageAt = now + REMOTE_REKEY_DLI_PAGE_INTERVAL_MS;
+                if (!dliTransactionActive && now >= it->second.nextDliAttemptAt &&
+                    it->second.dliAttempts < REMOTE_REKEY_DLI_MAX_ATTEMPTS) {
+                    it->second.dliAttempts++;
+                    it->second.nextDliAttemptAt = now + REMOTE_REKEY_DLI_ATTEMPT_INTERVAL_MS;
+                    startDli.push_back(rid);
+                }
+                continue;
+            }
+
+            // the subscriber fell off the data channel; nudge it back if no DLI
+            // transaction is already outstanding
+            if (!dliTransactionActive && now >= it->second.nextPageAt &&
+                it->second.dliPages < REMOTE_REKEY_DLI_MAX_PAGES) {
+                it->second.dliPages++;
+                it->second.nextPageAt = now + REMOTE_REKEY_DLI_PAGE_INTERVAL_MS;
+                page.push_back(rid);
+            }
+            continue;
+        }
+
+        if (ready) {
+            // the page succeeded and the subscriber is on a data channel; start the
+            // KMF-originated DLI exchange immediately, then keep waiting for a HELLO
+            it->second.waitingForDli = true;
+            it->second.dliDeadline = now + REMOTE_REKEY_DLI_WAIT_MS;
+            it->second.nextPageAt = now + REMOTE_REKEY_DLI_PAGE_INTERVAL_MS;
+            it->second.nextDliAttemptAt = now;
+            waiting.push_back(rid);
+            continue;
+        }
+
+        if (now >= it->second.deadline || it->second.attempts >= REMOTE_REKEY_MAX_PAGES) {
+            expiredNoChannel.push_back(rid);
+            m_remoteRekeys.erase(it);
+            continue;
+        }
+
+        if (now >= it->second.nextPageAt) {
+            it->second.attempts++;
+            it->second.nextPageAt = now + REMOTE_REKEY_PAGE_INTERVAL_MS;
+            page.push_back(rid);
+        }
+    }
+
+    for (uint32_t rid : page) {
+        if (!m_packetData->pageSubscriber(rid))
+            LogWarning(LOG_P25, P25_KMM_STR ", unable to page RID %u for remote rekey", rid);
+    }
+
+    // originate the DLI exchange outside the transaction lock
+    for (uint32_t rid : startDli) {
+        uint32_t payloadSize = 0U;
+        UInt8Array warmStart = write_KMM_WarmStart_Command(rid, rid, &payloadSize, true);
+        if (warmStart == nullptr) {
+            LogError(LOG_P25, P25_KMM_STR ", unable to build DLI Warm-Start, RID = %u", rid);
+            continue;
+        }
+
+        const uint32_t ipAddr = m_packetData->getIPAddress(rid);
+        if (ipAddr == 0U) {
+            LogWarning(LOG_P25, P25_KMM_STR ", no SNDCP address for DLI Warm-Start, RID = %u", rid);
+            eraseWarmStart(rid);
+            continue;
+        }
+
+        // AACA-D 12.3 version-0 DLI preamble: Format(1), MFID(1), ALGID(1),
+        // KID(2), MI(9); the Warm-Start itself is unencrypted
+        std::vector<uint8_t> datagram(14U + payloadSize, 0U);
+        datagram[0U] = 0U;
+        datagram[1U] = MFG_STANDARD;
+        datagram[2U] = ALGO_UNENCRYPT;
+        SET_UINT16(0U, datagram.data(), 3U);
+        ::memcpy(datagram.data() + 14U, warmStart.get(), payloadSize);
+
+        sockaddr_in dliAddress;
+        ::memset(&dliAddress, 0x00U, sizeof(dliAddress));
+        dliAddress.sin_family = AF_INET;
+        dliAddress.sin_port = htons(REMOTE_REKEY_DLI_PORT);
+        dliAddress.sin_addr.s_addr = htonl(ipAddr);
+
+        sockaddr_storage address;
+        ::memset(&address, 0x00U, sizeof(address));
+        ::memcpy(&address, &dliAddress, sizeof(dliAddress));
+
+        bool sent = false;
+        if (m_frameQueue != nullptr) {
+            sent = m_frameQueue->write(datagram.data(), (uint32_t)datagram.size(),
+                address, (uint32_t)sizeof(dliAddress));
+        }
+
+        if (sent) {
+            std::lock_guard<std::mutex> lock(m_warmStartMutex);
+            auto it = m_warmStartTransactions.find(rid);
+            if (it != m_warmStartTransactions.end()) {
+                it->second.dliAddress = address;
+                it->second.dliAddressLength = (uint32_t)sizeof(dliAddress);
+                it->second.hasDLIEndpoint = true;
+                it->second.kmfInitiated = true;
+            }
+        } else {
+            eraseWarmStart(rid);
+        }
+
+        LogInfoEx(LOG_P25, P25_KMM_STR ", DLI Warm-Start %s, RID = %u, address = %s:%u",
+            sent ? "sent" : "failed", rid, __IP_FROM_UINT(ipAddr).c_str(), REMOTE_REKEY_DLI_PORT);
+    }
+
+    for (uint32_t rid : waiting)
+        LogInfoEx(LOG_P25, P25_KMM_STR ", RID %u reached a data channel; originating DLI rekey", rid);
+
+    for (uint32_t rid : expiredNoChannel)
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey timed out waiting for RID %u to reach a data channel", rid);
+
+    for (uint32_t rid : expiredNoDli)
+        LogWarning(LOG_P25, P25_KMM_STR ", remote rekey timed out waiting for RID %u to originate a DLI HELLO (subscriber does not accept a Warm-Start over PDU)", rid);
+}
+
 /* Updates the timer by the passed number of milliseconds. */
 
 void P25OTARService::clock(uint32_t ms)
 {
     const uint64_t now = monotonicMilliseconds();
-    std::vector<WarmStartTransaction> timedOutWarmStarts;
+    std::vector<WarmStartTransaction> changeoverRetransmits;
+
+    clockRemoteRekeys(now);
 
     // scope is intentional
     {
@@ -412,8 +709,6 @@ void P25OTARService::clock(uint32_t ms)
         {
             std::lock_guard<std::mutex> lock(m_warmStartMutex);
 
-            // a missing Warm-Start acknowledgment does not prevent the Rekey
-            // attempt -- advance exactly once when the response timer expires
             for (auto it = m_warmStartTransactions.begin(); it != m_warmStartTransactions.end();) {
                 if (it->second.deadline > now) {
                     ++it;
@@ -421,10 +716,22 @@ void P25OTARService::clock(uint32_t ms)
                 }
 
                 if (it->second.state == WarmStartState::WAIT_WARM_ACK) {
-                    LogWarning(LOG_P25, P25_KMM_STR ", Warm-Start acknowledgment timed out; beginning Rekey, RSI = %u", it->first);
-                    it->second.state = WarmStartState::WAIT_REKEY_ACK;
-                    it->second.deadline = now + WARM_START_TIMEOUT_MS;
-                    timedOutWarmStarts.push_back(it->second);
+                    // a retransmitted Warm-Start repeats its KMM MN, which the APX
+                    // NAKs as a replayed message and abandons the exchange; wait the
+                    // full transaction timeout and rely on the SNDCP PDU retransmits
+                    LogWarning(LOG_P25, P25_KMM_STR ", Warm-Start acknowledgment timed out; aborting rekey, RSI = %u", it->first);
+                    eraseBytes(it->second.temporaryTEK.data(), it->second.temporaryTEK.size());
+                    it = m_warmStartTransactions.erase(it);
+                } else if (it->second.state == WarmStartState::WAIT_CHANGEOVER_RSP &&
+                    it->second.changeoverRetries < CHANGEOVER_MAX_RETRIES &&
+                    !it->second.changeoverFrame.empty()) {
+                    // the SU may have missed the Changeover Command; re-send the same
+                    // KMM message number instead of abandoning the completed rekey
+                    it->second.changeoverRetries++;
+                    it->second.deadline = now + CHANGEOVER_RETRY_TIMEOUT_MS;
+                    LogWarning(LOG_P25, P25_KMM_STR ", Changeover response timed out; retransmitting Changeover (%u/%u), RSI = %u",
+                        uint32_t(it->second.changeoverRetries), uint32_t(CHANGEOVER_MAX_RETRIES), it->first);
+                    changeoverRetransmits.push_back(it->second);
                     ++it;
                 } else {
                     LogWarning(LOG_P25, P25_KMM_STR ", rekey transaction timed out, RSI = %u", it->first);
@@ -434,66 +741,44 @@ void P25OTARService::clock(uint32_t ms)
             }
         }
 
-        // construct and send Rekey outside the transaction lock -- the command is
-        // protected by the temporary TEK sent in the original Warm Start
-        for (WarmStartTransaction& transaction : timedOutWarmStarts) {
-            uint32_t payloadSize = 0U;
-            KMMAuthContext auth;
+        // retransmit the stored Changeover Command outside the transaction lock
+        for (WarmStartTransaction& transaction : changeoverRetransmits) {
+            bool sent = false;
+            if (!transaction.changeoverFrame.empty()) {
+                uint8_t responseMI[MI_LENGTH_BYTES];
+                ::memset(responseMI, 0x00U, sizeof(responseMI));
 
-            std::vector<std::vector<uint8_t>> additionalResponses;
-
-            // prepare the Rekey command for transmission
-            UInt8Array rekey = write_KMM_Rekey_Command(transaction.llId, transaction.rsi,
-                KMM_HelloFlag::REKEY_REQUEST_UKEK, &payloadSize, auth, &additionalResponses, true);
-
-            bool sent = rekey != nullptr && payloadSize > 0U;
-            uint8_t algoId = ALGO_UNENCRYPT;
-            uint16_t kid = 0U;
-            bool encrypted = true;
-            if (sent)
-                sent = resolveResponseSecurity(rekey.get(), payloadSize, encrypted, algoId, kid);
-
-            // lambda function to send the Rekey command, either via the data link independent endpoint or the standard PDU writer
-            auto sendRekey = [&](const uint8_t* response, uint32_t responseLength) -> bool {
-                uint8_t mi[MI_LENGTH_BYTES] = { 0U };
-                UInt8Array encryptedResponse = cryptKMM(algoId, kid, mi, response, responseLength, true);
-                if (encryptedResponse == nullptr)
-                    return false;
-
-                if (transaction.dataLinkIndependent) {
-                    if (!transaction.hasDLIEndpoint || m_frameQueue == nullptr)
-                        return false;
-
-                    std::vector<uint8_t> datagram(14U + responseLength, 0U);
-                    datagram[0U] = 0U;
-                    datagram[1U] = MFG_STANDARD;
-                    datagram[2U] = algoId;
-                    SET_UINT16(kid, datagram.data(), 3U);
-                    ::memcpy(datagram.data() + 5U, mi, MI_LENGTH_BYTES);
-                    ::memcpy(datagram.data() + 14U, encryptedResponse.get(), responseLength);
-                    return m_frameQueue->write(datagram.data(), (uint32_t)datagram.size(),
-                        transaction.dliAddress, transaction.dliAddressLength);
+                const uint8_t* outgoing = transaction.changeoverFrame.data();
+                UInt8Array encryptedResponse = nullptr;
+                if (transaction.changeoverEncrypted) {
+                    encryptedResponse = cryptKMM(transaction.changeoverAlgId, transaction.changeoverKId, responseMI,
+                        transaction.changeoverFrame.data(), (uint32_t)transaction.changeoverFrame.size(), true);
+                    if (encryptedResponse != nullptr)
+                        outgoing = encryptedResponse.get();
                 }
 
-                return m_packetData->write_PDU_KMM(encryptedResponse.get(), responseLength,
-                    transaction.llId, true, algoId, kid, mi);
-            };
-
-            if (sent)
-                sent = sendRekey(rekey.get(), payloadSize);
-
-            if (sent) {
-                for (const std::vector<uint8_t>& response : additionalResponses) {
-                    if (!sendRekey(response.data(), (uint32_t)response.size())) {
-                        sent = false;
-                        break;
-                    }
+                const bool encryptionReady = !transaction.changeoverEncrypted || encryptedResponse != nullptr;
+                if (encryptionReady && transaction.hasDLIEndpoint && m_frameQueue != nullptr) {
+                    std::vector<uint8_t> datagram(14U + transaction.changeoverFrame.size(), 0U);
+                    datagram[0U] = 0U;
+                    datagram[1U] = MFG_STANDARD;
+                    datagram[2U] = transaction.changeoverEncrypted ? transaction.changeoverAlgId : ALGO_UNENCRYPT;
+                    const uint16_t dliKId = transaction.changeoverEncrypted ? transaction.changeoverKId : 0U;
+                    SET_UINT16(dliKId, datagram.data(), 3U);
+                    if (transaction.changeoverEncrypted)
+                        ::memcpy(datagram.data() + 5U, responseMI, MI_LENGTH_BYTES);
+                    ::memcpy(datagram.data() + 14U, outgoing, transaction.changeoverFrame.size());
+                    sent = m_frameQueue->write(datagram.data(), (uint32_t)datagram.size(),
+                        transaction.dliAddress, transaction.dliAddressLength);
+                } else if (encryptionReady && m_packetData != nullptr) {
+                    sent = m_packetData->write_PDU_KMM(outgoing, (uint32_t)transaction.changeoverFrame.size(),
+                        transaction.llId, transaction.changeoverEncrypted, transaction.changeoverAlgId,
+                        transaction.changeoverKId, transaction.changeoverEncrypted ? responseMI : nullptr);
                 }
             }
 
-            LogInfoEx(LOG_P25, P25_KMM_STR ", Warm-Start timeout, rekey %s, RSI = %u", sent ? "start" : "failed", transaction.rsi);
-            if (!sent)
-                eraseWarmStart(transaction.rsi);
+            LogInfoEx(LOG_P25, P25_KMM_STR ", Changeover retransmission %s, RSI = %u, attempt = %u, MN = %u",
+                sent ? "sent" : "failed", transaction.rsi, uint32_t(transaction.changeoverRetries), uint32_t(transaction.changeoverMN));
         }
     }
 
@@ -640,17 +925,39 @@ uint16_t P25OTARService::reserveOutboundMessageNumbers(uint32_t rsi, uint16_t co
     assert(rsi != 0U);
     assert(count != 0U);
 
-    uint16_t first = 3U;
+    static const char* KMM_MN_STATE_FILE = "/etc/dvm/otar_mn.state";
+
+    uint16_t first = 0U;
     {
         std::lock_guard<std::mutex> lock(m_outboundMessageNumberMutex);
         auto it = m_rsiMessageNumber.find(rsi);
-        if (it != m_rsiMessageNumber.end())
+        if (it != m_rsiMessageNumber.end()) {
             first = it->second;
+        } else {
+            // the APX ignores a KMM whose message number repeats one it has
+            // already processed (e.g. after a KMF restart), so persist the next
+            // outbound message number across restarts
+            FILE* state = ::fopen(KMM_MN_STATE_FILE, "rb");
+            if (state != nullptr) {
+                unsigned int value = 0U;
+                if (::fscanf(state, "%u", &value) == 1 && value > 0U && value < 65535U)
+                    first = (uint16_t)value;
+                ::fclose(state);
+            }
+            if (first == 0U)
+                first = 7U;
+        }
 
         // reserve before constructing or dispatching the KMM -- a failed attempt
         // may skip numbers, which is valid; reusing a concurrently allocated MN
         // is not
         m_rsiMessageNumber[rsi] = (uint16_t)(first + count);
+
+        FILE* state = ::fopen(KMM_MN_STATE_FILE, "wb");
+        if (state != nullptr) {
+            ::fprintf(state, "%u\n", (unsigned int)m_rsiMessageNumber[rsi]);
+            ::fclose(state);
+        }
     }
 
     if (m_debug) {
@@ -748,6 +1055,20 @@ void P25OTARService::taskNetworkRx(OTARPacketRequest* req)
                 return;
             }
 
+            // remember the outer encryption context so an unanswered Changeover
+            // can be retransmitted in the same form
+            if (responseEncrypted && payloadSize >= 10U && pduUserData[0U] == KMM_MessageType::CHANGEOVER_CMD) {
+                const uint32_t changeoverRsi = GET_UINT24(pduUserData.get(), 4U);
+                std::lock_guard<std::mutex> lock(network->m_warmStartMutex);
+                auto changeover = network->m_warmStartTransactions.find(changeoverRsi);
+                if (changeover != network->m_warmStartTransactions.end() &&
+                    changeover->second.state == WarmStartState::WAIT_CHANGEOVER_RSP) {
+                    changeover->second.changeoverEncrypted = true;
+                    changeover->second.changeoverAlgId = algoId;
+                    changeover->second.changeoverKId = kid;
+                }
+            }
+
             // lambda function to send KMM responses, handling encryption if necessary
             auto sendResponse = [&](const uint8_t* response, uint32_t responseLength) -> bool {
                 uint8_t responseMI[MI_LENGTH_BYTES] = { 0U };
@@ -768,7 +1089,8 @@ void P25OTARService::taskNetworkRx(OTARPacketRequest* req)
                 datagram[0U] = 0U;
                 datagram[1U] = MFG_STANDARD;
                 datagram[2U] = responseEncrypted ? algoId : ALGO_UNENCRYPT;
-                SET_UINT16(responseEncrypted ? kid : 0U, datagram.get(), 3U);
+                const uint16_t dliKId = responseEncrypted ? kid : 0U;
+                SET_UINT16(dliKId, datagram.get(), 3U);
 
                 if (responseEncrypted)
                     ::memcpy(datagram.get() + 5U, responseMI, MI_LENGTH_BYTES);
@@ -915,11 +1237,30 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
     auth.algorithmId = frame->getMACAlgId();
     auth.keyId = frame->getMACKId();
     auth.format = frame->getMACFormat();
+    LogInfoEx(LOG_P25, P25_KMM_STR ", inbound KMM header, msgId = $%02X, respKind = %u, macType = $%02X, macAlg = $%02X, macKId = $%04X, macFormat = $%02X, MN = %u",
+        frame->getMessageId(), frame->getResponseKind(), frame->getMACType(), frame->getMACAlgId(), frame->getMACKId(), frame->getMACFormat(), frame->getMessageNumber());
 
     // AACA-D Table 79 requires DLI registration -- registration itself and a
     // repeated deregistration are allowed before registered service exists
-    if (dataLinkIndependent && frame->getMessageId() != KMM_MessageType::REG_CMD && frame->getMessageId() != KMM_MessageType::DEREG_CMD &&
+    if (dataLinkIndependent && frame->getMessageId() == KMM_MessageType::HELLO &&
         m_dliRegistered.find(frame->getSrcLLId()) == m_dliRegistered.end()) {
+        lookups::RadioId ridEntry = m_network->m_ridLookup->find(frame->getSrcLLId());
+        if (!ridEntry.radioDefault() && ridEntry.radioEnabled()) {
+            m_dliRegistered[frame->getSrcLLId()] = true;
+            LogInfoEx(LOG_P25, P25_KMM_STR ", implicit DLI registration on HELLO for provisioned RSI = %u", frame->getSrcLLId());
+        }
+    }
+    // a KMF-originated Warm-Start creates the transaction before the subscriber has
+    // ever registered over DLI; a response that correlates with that transaction
+    // must be accepted even though no HELLO has been seen yet
+    bool dliTransactionPending = false;
+    if (dataLinkIndependent) {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        dliTransactionPending = m_warmStartTransactions.find(frame->getSrcLLId()) != m_warmStartTransactions.end();
+    }
+
+    if (dataLinkIndependent && frame->getMessageId() != KMM_MessageType::REG_CMD && frame->getMessageId() != KMM_MessageType::DEREG_CMD &&
+        m_dliRegistered.find(frame->getSrcLLId()) == m_dliRegistered.end() && !dliTransactionPending) {
         LogWarning(LOG_P25, P25_KMM_STR ", rejecting unregistered DLI RSI = %u", frame->getSrcLLId());
         if (frame->getResponseKind() == KMM_ResponseKind::IMMEDIATE)
             return write_KMM_NoService(llId, frame->getSrcLLId(), payloadSize, auth);
@@ -1002,8 +1343,18 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
         }
     }
 
-    // validate the inbound message number (MN) and maintain a fingerprint for replay protection
-    if (frame->getHasMessageNumber()) {
+    // an authenticated KMM that correlates with a KMF-originated DLI transaction
+    // proves a provisioned subscriber; remember the registration for this session
+    if (dataLinkIndependent && auth.authenticated && dliTransactionPending &&
+        m_dliRegistered.find(frame->getSrcLLId()) == m_dliRegistered.end()) {
+        m_dliRegistered[frame->getSrcLLId()] = true;
+        LogInfoEx(LOG_P25, P25_KMM_STR ", implicit DLI registration on authenticated KMM for RSI = %u", frame->getSrcLLId());
+    }
+
+    // validate the inbound message number (MN) and maintain a fingerprint for replay protection;
+    // a NAK legitimately repeats the last processed inbound MN in its header, so it is
+    // correlated against the outstanding transaction rather than the replay window below
+    if (frame->getHasMessageNumber() && frame->getMessageId() != KMM_MessageType::NAK) {
         const uint32_t rsi = frame->getSrcLLId();
         const uint16_t received = frame->getMessageNumber();
 
@@ -1040,6 +1391,34 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
         llId = frame->getSrcLLId();
     }
 
+    // a data-link-independent exchange proves the subscriber is driving the rekey
+    // itself; drop any queued console page request so it cannot interfere with the
+    // DLI exchange (the HELLO path below completes the rekey over DLI)
+    if (dataLinkIndependent) {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        // a HELLO that follows an unanswered KMF-originated Warm-Start expects a
+        // fresh command; reuse of the old MN is NAK'd by an APX as a replay
+        if (frame->getMessageId() == KMM_MessageType::HELLO) {
+            auto warm = m_warmStartTransactions.find(frame->getSrcLLId());
+            if (warm != m_warmStartTransactions.end() &&
+                warm->second.state == WarmStartState::WAIT_WARM_ACK && warm->second.kmfInitiated) {
+                eraseBytes(warm->second.temporaryTEK.data(), warm->second.temporaryTEK.size());
+                m_warmStartTransactions.erase(warm);
+                LogInfoEx(LOG_P25, P25_KMM_STR ", discarded unanswered KMF DLI Warm-Start after HELLO, RID = %u", frame->getSrcLLId());
+            }
+        }
+
+        if (m_remoteRekeys.erase(frame->getSrcLLId()) > 0U)
+            LogInfoEx(LOG_P25, P25_KMM_STR ", DLI KMM received, clearing queued remote rekey request, RID = %u", frame->getSrcLLId());
+    }
+
+    // a valid KMM response proves the SU received the outstanding downlink even
+    // when its link-layer OSP ACK was lost or used an unexpected status byte;
+    // clear the pending record and unblock the next KMM command immediately
+    if (frame->getMessageId() != KMM_MessageType::HELLO && m_packetData != nullptr) {
+        m_packetData->acknowledgeSNDCPDownlink(llId);
+    }
+
     // handle the KMM message based on its type
     switch (frame->getMessageId()) {
         case KMM_MessageType::CHANGEOVER_RSP:
@@ -1047,8 +1426,40 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
             m_network->subscriberOperations().complete(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_CHANGEOVER, llId, 0U);
 
             KMMChangeover* kmm = static_cast<KMMChangeover*>(frame.get());
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto pending = m_pendingChangeoverKeyset.find(kmm->getSrcLLId());
+                const uint8_t target = (pending != m_pendingChangeoverKeyset.end()) ? pending->second : kmm->getActiveKeysetId();
+                if (pending != m_pendingChangeoverKeyset.end())
+                    m_pendingChangeoverKeyset.erase(pending);
+                if (target != 0U && kmm->getActiveKeysetId() != 0U) {
+                    m_activeKeysetId[kmm->getSrcLLId()] = target;
+                    FILE* state = ::fopen("/etc/dvm/otar_keyset.state", "wb");
+                    if (state != nullptr) {
+                        for (const auto& entry : m_activeKeysetId)
+                            ::fprintf(state, "%u %u\n", (unsigned int)entry.first, (unsigned int)entry.second);
+                        ::fclose(state);
+                    }
+                }
+            }
             LogInfoEx(LOG_P25, P25_KMM_STR ", %s, llId = %u, supersededKeysetId = $%02X, activeKeysetId = $%02X", kmm->toString().c_str(),
                 llId, kmm->getSupersededKeysetId(), kmm->getActiveKeysetId());
+
+            bool completionPending = false;
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto warm = m_warmStartTransactions.find(kmm->getSrcLLId());
+                completionPending = warm != m_warmStartTransactions.end() &&
+                    warm->second.state == WarmStartState::WAIT_CHANGEOVER_RSP;
+            }
+            if (completionPending) {
+                const uint16_t changeRsiMN = reserveOutboundMessageNumbers(llId);
+                UInt8Array changeRsi = write_KMM_ChangeRSI_Command(llId, kmm->getSrcLLId(),
+                    changeRsiMN, changeRsiMN, payloadSize, auth, true);
+                if (changeRsi == nullptr)
+                    eraseWarmStart(kmm->getSrcLLId());
+                return changeRsi;
+            }
         }
         break;
 
@@ -1175,6 +1586,48 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
         case KMM_MessageType::CHANGE_RSI_RSP:
         {
             KMMChangeRSI* kmm = static_cast<KMMChangeRSI*>(frame.get());
+            bool completionPending = false;
+            bool completionAccepted = false;
+            uint16_t completionInitialMN = 0U;
+
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto it = m_warmStartTransactions.find(kmm->getSrcLLId());
+                if (it != m_warmStartTransactions.end() && it->second.state == WarmStartState::WAIT_COMPLETION_RSI_RSP) {
+                    completionPending = true;
+                    if (kmm->getOldRSI() == kmm->getSrcLLId() && kmm->getNewRSI() == kmm->getSrcLLId() &&
+                        kmm->getStatus() == KMM_Status::CMD_PERFORMED && auth.authenticated &&
+                        auth.keyId == it->second.changeRsiMACKId && kmm->KMMFrame::getMessageNumber() == it->second.resynchronizedMN) {
+                        completionInitialMN = it->second.resynchronizedMN;
+                        completionAccepted = true;
+                    }
+                }
+            }
+
+            if (completionPending) {
+                if (!completionAccepted) {
+                    LogWarning(LOG_P25, P25_KMM_STR ", failed Change-RSI rekey completion response, RSI = %u, status = $%02X, authKid = $%04X, MN = %u", kmm->getSrcLLId(), kmm->getStatus(), auth.keyId, kmm->KMMFrame::getMessageNumber());
+                    eraseWarmStart(kmm->getSrcLLId());
+                    return nullptr;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(m_outboundMessageNumberMutex);
+                    m_rsiMessageNumber[kmm->getSrcLLId()] = (uint16_t)(completionInitialMN + 1U);
+                    FILE* state = ::fopen("/etc/dvm/otar_mn.state", "wb");
+                    if (state != nullptr) {
+                        ::fprintf(state, "%u\n", (unsigned int)m_rsiMessageNumber[kmm->getSrcLLId()]);
+                        ::fclose(state);
+                    }
+                }
+                m_rsiInboundMessageNumber[kmm->getSrcLLId()] = kmm->KMMFrame::getMessageNumber();
+
+                LogInfoEx(LOG_P25, P25_KMM_STR ", Change-RSI rekey completion acknowledged, RSI = %u, initialMN = %u, authKid = $%04X", kmm->getSrcLLId(), completionInitialMN, auth.keyId);
+                m_network->subscriberOperations().complete(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_CHANGERSI, llId, 0U);
+                eraseWarmStart(kmm->getSrcLLId());
+                return nullptr;
+            }
+
             bool resynchronized = false;
             uint16_t initialMN = 0U;
 
@@ -1218,6 +1671,8 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
         {
             KMMRekeyAck* kmm = static_cast<KMMRekeyAck*>(frame.get());
             bool rekeyComplete = false;
+            uint8_t changeoverSupersededKeysetId = 1U;
+            uint8_t changeoverActiveKeysetId = 2U;
             LogInfoEx(LOG_P25, P25_KMM_STR ", %s, llId = %u, ackMessageId = $%02X, numOfStatus = %u", kmm->toString().c_str(),
                 llId, kmm->getAckMessageId(), kmm->getNumberOfKeyStatus());
 
@@ -1238,8 +1693,19 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
                     std::lock_guard<std::mutex> lock(m_warmStartMutex);
 
                     auto it = m_warmStartTransactions.find(kmm->getSrcLLId());
-                    validWarmAck = it != m_warmStartTransactions.end() && it->second.state == WarmStartState::WAIT_WARM_ACK &&
+                    const bool tempKeyAuthenticated = it != m_warmStartTransactions.end() &&
+                        auth.authenticated && auth.keyId == it->second.temporaryKId;
+                    const bool messageNumberMatched = it != m_warmStartTransactions.end() &&
                         kmm->getHasMessageNumber() && kmm->getMessageNumber() == it->second.warmStartMN;
+                    validWarmAck = it != m_warmStartTransactions.end() &&
+                        it->second.state == WarmStartState::WAIT_WARM_ACK &&
+                        (messageNumberMatched || tempKeyAuthenticated);
+
+                    if (it != m_warmStartTransactions.end() && it->second.state == WarmStartState::WAIT_WARM_ACK) {
+                        LogInfoEx(LOG_P25, P25_KMM_STR ", Warm-Start acknowledgment correlation, RSI = %u, hasMN = %u, MN = %u, expectedMN = %u, authKeyId = $%04X, tempKId = $%04X, valid = %u",
+                            kmm->getSrcLLId(), kmm->getHasMessageNumber() ? 1U : 0U, kmm->getMessageNumber(), it->second.warmStartMN,
+                            auth.keyId, it->second.temporaryKId, validWarmAck ? 1U : 0U);
+                    }
 
                     // if the Warm-Start acknowledgment is valid, update the transaction state and deadline
                     if (validWarmAck) {
@@ -1293,23 +1759,31 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
                                 status.kId()) != it->second.permittedFinalKIds.end();
                     }
 
-                    const bool authorized = statusesAccepted && auth.keyId != it->second.temporaryKId &&
+                    // the APX authenticates the rekey acknowledgment with the temporary TEK
+                    // from warm start; some radios use one of the delivered permanent TEKs
+                    const bool macByTemporaryTEK = auth.keyId != 0U && auth.keyId == it->second.temporaryKId;
+                    const bool macByPermanentTEK =
                         std::find(it->second.permittedFinalKIds.begin(), it->second.permittedFinalKIds.end(), auth.keyId) != it->second.permittedFinalKIds.end();
+                    const bool authorized = statusesAccepted && (macByTemporaryTEK || macByPermanentTEK);
 
                     // check if the rekey acknowledgment is authorized
                     if (!authorized) {
-                        LogWarning(LOG_P25, P25_KMM_STR ", rekey acknowledgment did not use a delivered permanent TEK, RSI = %u", kmm->getSrcLLId());
+                        LogWarning(LOG_P25, P25_KMM_STR ", rekey acknowledgment not authorized, RSI = %u, authKid = $%04X, tempKid = $%04X, statusesAccepted = %d", kmm->getSrcLLId(), auth.keyId, it->second.temporaryKId, statusesAccepted ? 1 : 0);
                         eraseBytes(it->second.temporaryTEK.data(), it->second.temporaryTEK.size());
                         m_warmStartTransactions.erase(it);
                     } else {
                         it->second.pendingRekeyMNs.erase(mn);
                         it->second.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
 
-                        // if there are no more pending rekey message numbers, clean up the warm start transaction
+                        // if there are no more pending rekey message numbers, keep the transaction
+                        // alive until changeover/Change-RSI completes the rekey request
                         if (it->second.pendingRekeyMNs.empty()) {
                             rekeyComplete = true;
+                            changeoverSupersededKeysetId = it->second.supersededKeysetId;
+                            changeoverActiveKeysetId = it->second.activeKeysetId;
                             eraseBytes(it->second.temporaryTEK.data(), it->second.temporaryTEK.size());
-                            m_warmStartTransactions.erase(it);
+                            it->second.state = WarmStartState::WAIT_CHANGEOVER_RSP;
+                            it->second.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
                         }
                     }
                 }
@@ -1319,10 +1793,20 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
             if (rekeyComplete && m_network->m_kmfChangeoverAfterRekey) {
                 m_network->subscriberOperations().complete(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_REKEY, llId, 0U);
 
-                // bryanb: should these be hardcoded? as this causes whatever SU on a DVM system to swap to keyset 1
-                static constexpr uint8_t SUPERSEDED_KEYSET_ID = 1U;
-                static constexpr uint8_t ACTIVE_KEYSET_ID = 1U;
-                return write_KMM_Changeover_Command(llId, kmm->getSrcLLId(), SUPERSEDED_KEYSET_ID, ACTIVE_KEYSET_ID, payloadSize);
+                {
+                    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                    m_pendingChangeoverKeyset[kmm->getSrcLLId()] = changeoverActiveKeysetId;
+                }
+                return write_KMM_Changeover_Command(llId, kmm->getSrcLLId(), changeoverSupersededKeysetId, changeoverActiveKeysetId, payloadSize);
+            }
+            else if (rekeyComplete) {
+                m_network->subscriberOperations().complete(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_REKEY, llId, 0U);
+                const uint16_t changeRsiMN = reserveOutboundMessageNumbers(llId);
+                UInt8Array changeRsi = write_KMM_ChangeRSI_Command(llId, kmm->getSrcLLId(),
+                    changeRsiMN, changeRsiMN, payloadSize, auth, true);
+                if (changeRsi == nullptr)
+                    eraseWarmStart(kmm->getSrcLLId());
+                return changeRsi;
             }
         }
         break;
@@ -1609,7 +2093,7 @@ bool P25OTARService::resolveResponseSecurity(const uint8_t* data, uint32_t len, 
         return true;
     }
 
-    if (encrypted || !requiresEncryptedKMM(messageId))
+    if (!requiresEncryptedKMM(messageId))
         return true;
 
     // this is locally generated and its total length has already been checked;
@@ -1670,9 +2154,11 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
     uint8_t kekAlgId = P25DEF::ALGO_UNENCRYPT;
     uint16_t kekKId = 0U;
 
-    // warm start makes its temporary TEK the KEK and MAC/outer-encryption key for
-    // the immediately following Rekey -- ordinary rekey continues to use the UKEK
-    ::EKCKeyItem keyItem;
+    // the inner key-wrapping KEK is always the UKEK; during warm start the
+    // temporary TEK only protects the outer KMM and MAC until the permanent
+    // TEKs have been delivered
+    ::EKCKeyItem keyItem = resolveUKEK(kmmRSI);
+    ::EKCKeyItem warmStartTekItem;
     if (useWarmStartTEK) {
         uint16_t temporaryKId = 0U;
 
@@ -1687,9 +2173,7 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
         }
 
         if (temporaryKId != 0U)
-            keyItem = resolveWarmStartTEK(temporaryKId, kmmRSI);
-    } else {
-        keyItem = resolveUKEK(kmmRSI);
+            warmStartTekItem = resolveWarmStartTEK(temporaryKId, kmmRSI);
     }
 
     // if a valid key item was resolved, extract its key, algorithm ID, and key ID
@@ -1737,7 +2221,7 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
     // key wrap; select an AES TEK already authorized for this subscriber
     EKCKeyItem macTekItem;
     if (useWarmStartTEK) {
-        macTekItem = keyItem;
+        macTekItem = warmStartTekItem;
     } else if (auth.authenticated) {
         macTekItem = resolveTEK(auth.keyId, auth.algorithmId, kmmRSI);
 
@@ -1782,8 +2266,31 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
     outKmm.setMACAlgId(macTekItem.algId());
     outKmm.setMACKId((uint16_t)macTekItem.kId());
 
+    uint8_t supersededKeysetId = 1U;
+    uint8_t rekeyKeysetId = 2U;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto activeIt = m_activeKeysetId.find(kmmRSI);
+        if (activeIt == m_activeKeysetId.end()) {
+            FILE* state = ::fopen("/etc/dvm/otar_keyset.state", "rb");
+            if (state != nullptr) {
+                unsigned int stateRsi = 0U;
+                unsigned int stateKeyset = 0U;
+                while (::fscanf(state, "%u %u", &stateRsi, &stateKeyset) == 2) {
+                    if (stateKeyset >= 1U && stateKeyset <= 15U)
+                        m_activeKeysetId[stateRsi] = (uint8_t)stateKeyset;
+                }
+                ::fclose(state);
+                activeIt = m_activeKeysetId.find(kmmRSI);
+            }
+        }
+        if (activeIt != m_activeKeysetId.end() && activeIt->second != 0U)
+            supersededKeysetId = activeIt->second;
+        rekeyKeysetId = (supersededKeysetId == 1U) ? 2U : 1U;
+    }
+
     KeysetItem ks;
-    ks.keysetId(1U);
+    ks.keysetId(rekeyKeysetId);
     ks.algId(ALGO_AES_256); // we currently can only OTAR AES256 keys
     if (kekAlgId != P25DEF::ALGO_UNENCRYPT)
         ks.keyLength(P25DEF::MAX_WRAPPED_ENC_KEY_LENGTH_BYTES);
@@ -1895,6 +2402,8 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
         batch.setKeysets(std::vector<KeysetItem>{batchKeyset});
         batch.setMessageNumber((uint16_t)(mn + batchIndex));
         batch.setComplete((batchIndex + 1U) == batchCount);
+        LogInfoEx(LOG_P25, P25_KMM_STR ", generated REKEY_CMD, MN = %u, macAlg = $%02X, macKId = $%04X, macFormat = $%02X, authFormat = $%02X, authKeyId = $%04X",
+            batch.getMessageNumber(), batch.getMACAlgId(), batch.getMACKId(), batch.getMACFormat(), auth.format, auth.keyId);
 
         // check if the frame length exceeds the maximum allowed native encrypted KMM length
         const uint32_t frameLength = batch.fullLength();
@@ -1944,6 +2453,8 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
             transaction.state = WarmStartState::WAIT_REKEY_ACK;
             transaction.llId = llId;
             transaction.rsi = kmmRSI;
+            transaction.supersededKeysetId = supersededKeysetId;
+            transaction.activeKeysetId = rekeyKeysetId;
             for (const p25::kmm::KeyItem& deliveredKey : keys)
                 transaction.permittedFinalKIds.push_back(deliveredKey.kId());
 
@@ -1957,7 +2468,11 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
             for (size_t batchIndex = 0U; batchIndex < batchCount; ++batchIndex)
                 it->second.pendingRekeyMNs.push_back((uint16_t)(mn + batchIndex));
 
+            it->second.supersededKeysetId = supersededKeysetId;
+            it->second.activeKeysetId = rekeyKeysetId;
             it->second.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
+            LogInfoEx(LOG_P25, P25_KMM_STR ", rekey keyset selection, RSI = %u, supersededKeysetId = $%02X, activeKeysetId = $%02X",
+                kmmRSI, supersededKeysetId, rekeyKeysetId);
         }
     }
 
@@ -1983,12 +2498,45 @@ UInt8Array P25OTARService::write_KMM_WarmStart_Command(uint32_t llId, uint32_t k
     if (ukek.getKey(ukekBytes) != P25DEF::MAX_ENC_KEY_LENGTH_BYTES)
         return nullptr;
 
-    // initialize a new warm start transaction for this RSI
     WarmStartTransaction transaction;
+    bool reuseWarmStart = false;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto existing = m_warmStartTransactions.find(kmmRSI);
+        if (existing != m_warmStartTransactions.end() &&
+            existing->second.state == WarmStartState::WAIT_WARM_ACK &&
+            existing->second.temporaryKId != 0U)
+        {
+            transaction = existing->second;
+            transaction.llId = llId;
+            transaction.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
+            transaction.warmStartRetries = 0U;
+            reuseWarmStart = true;
+        }
+    }
+
+    if (!reuseWarmStart) {
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto existing = m_warmStartTransactions.find(kmmRSI);
+        if (existing != m_warmStartTransactions.end()) {
+            if (existing->second.state == WarmStartState::WAIT_CHANGEOVER_RSP ||
+                existing->second.state == WarmStartState::WAIT_COMPLETION_RSI_RSP ||
+                existing->second.state == WarmStartState::WAIT_REKEY_ACK) {
+                eraseBytes(existing->second.temporaryTEK.data(), existing->second.temporaryTEK.size());
+                m_warmStartTransactions.erase(existing);
+            }
+            else {
+                return nullptr;
+            }
+        }
+    }
+    // initialize a new warm start transaction for this RSI
     transaction.llId = llId;
     transaction.rsi = kmmRSI;
     transaction.warmStartMN = reserveOutboundMessageNumbers(llId);
     transaction.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
+    transaction.warmStartRetries = 0U;
     transaction.dataLinkIndependent = dataLinkIndependent;
 
     lookups::RadioId ridEntry = m_network->m_ridLookup->find(kmmRSI);
@@ -2047,6 +2595,7 @@ UInt8Array P25OTARService::write_KMM_WarmStart_Command(uint32_t llId, uint32_t k
         eraseBytes(transaction.temporaryTEK.data(), transaction.temporaryTEK.size());
         return nullptr;
     }
+    }
 
     P25Crypto crypto;
     UInt8Array wrapped = crypto.cryptAES_TEK(ukekBytes, transaction.temporaryTEK.data(), P25DEF::MAX_ENC_KEY_LENGTH_BYTES);
@@ -2089,15 +2638,21 @@ UInt8Array P25OTARService::write_KMM_WarmStart_Command(uint32_t llId, uint32_t k
     outKmm.encode(encoded.get());
     outKmm.generateMAC(transaction.temporaryTEK.data(), encoded.get());
 
+    // remember the exact clear Warm-Start frame so a missed acknowledgment can be
+    // retried with the same temporary TEK/KID/MN
+    transaction.warmStartFrame.assign(encoded.get(), encoded.get() + length);
+
     // scope is intentional
     {
         std::lock_guard<std::mutex> lock(m_warmStartMutex);
 
-        // erase any previous warm start transaction for this RSI before storing the new one
+        // erase any previous warm start transaction for this RSI before storing the new one;
+        // keep the frame but do not carry the old retry budget into a fresh Warm-Start
         auto old = m_warmStartTransactions.find(kmmRSI);
         if (old != m_warmStartTransactions.end())
             eraseBytes(old->second.temporaryTEK.data(), old->second.temporaryTEK.size());
 
+        transaction.warmStartRetries = 0U;
         m_warmStartTransactions[kmmRSI] = transaction;
     }
 
@@ -2118,15 +2673,49 @@ UInt8Array P25OTARService::write_KMM_WarmStart_Command(uint32_t llId, uint32_t k
 
 UInt8Array P25OTARService::write_KMM_ChangeRSI_Command(uint32_t llId, uint32_t kmmRSI,
     uint16_t currentSUMN, uint16_t initialMN, uint32_t* payloadSize,
-    const KMMAuthContext& auth)
+    const KMMAuthContext& auth, bool completion)
 {
     if (payloadSize != nullptr)
         *payloadSize = 0U;
-    if (!auth.authenticated || auth.algorithmId != ALGO_AES_256 || auth.keyId == 0U)
+    if (!auth.authenticated || auth.algorithmId != ALGO_AES_256)
         return nullptr;
 
     // resolve the TEK to be used for generating the MAC of the Change-RSI command
-    EKCKeyItem macTekItem = resolveTEK(auth.keyId, auth.algorithmId, kmmRSI);
+    EKCKeyItem macTekItem;
+    if (completion) {
+        lookups::RadioId ridEntry = m_network->m_ridLookup->find(kmmRSI);
+        const std::vector<uint16_t> allowedKIds = ridEntry.allowedKIds();
+
+        // completion follows the rekey and must use a delivered permanent TEK,
+        // never the warm-start temporary TEK which the SU erases on REKEY_ACK
+        if (auth.keyId != 0U &&
+            (allowedKIds.empty() || std::find(allowedKIds.begin(), allowedKIds.end(), auth.keyId) != allowedKIds.end()))
+            macTekItem = resolveTEK(auth.keyId, auth.algorithmId, kmmRSI);
+
+        if (macTekItem.isInvalid()) {
+            for (const EKCKeyItem& candidate : m_network->m_cryptoLookup->keys()) {
+                if (candidate.algId() == ALGO_AES_256 &&
+                    (allowedKIds.empty() || std::find(allowedKIds.begin(), allowedKIds.end(), (uint16_t)candidate.kId()) != allowedKIds.end())) {
+                    macTekItem = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (macTekItem.isInvalid()) {
+            for (uint16_t allowedKId : allowedKIds) {
+                macTekItem = resolveTEK(allowedKId, ALGO_AES_256, kmmRSI);
+                if (!macTekItem.isInvalid())
+                    break;
+            }
+        }
+    }
+    else {
+        if (auth.keyId == 0U)
+            return nullptr;
+        macTekItem = resolveTEK(auth.keyId, auth.algorithmId, kmmRSI);
+    }
+
     if (macTekItem.isInvalid()) {
         LogError(LOG_P25, P25_KMM_STR ", cannot build Change-RSI Command; authenticated TEK unavailable, RSI = %u", kmmRSI);
         return nullptr;
@@ -2142,9 +2731,9 @@ UInt8Array P25OTARService::write_KMM_ChangeRSI_Command(uint32_t llId, uint32_t k
     outKmm.setHasMessageNumber(true);
     outKmm.setMessageNumber(currentSUMN);
     outKmm.setMACType(KMM_MAC::ENH_MAC);
-    outKmm.setMACAlgId(auth.algorithmId);
-    outKmm.setMACKId(auth.keyId);
-    outKmm.setMACFormat(auth.format);
+    outKmm.setMACAlgId(macTekItem.algId());
+    outKmm.setMACKId((uint16_t)macTekItem.kId());
+    outKmm.setMACFormat(completion ? (uint8_t)KMM_MAC_FORMAT_CBC : auth.format);
 
     // encode the Change-RSI command and prepare it for MAC generation
     const uint32_t frameLength = outKmm.fullLength();
@@ -2164,14 +2753,17 @@ UInt8Array P25OTARService::write_KMM_ChangeRSI_Command(uint32_t llId, uint32_t k
         if (it == m_warmStartTransactions.end())
             return nullptr;
 
-        it->second.state = WarmStartState::WAIT_CHANGE_RSI_RSP;
+        it->second.state = completion ? WarmStartState::WAIT_COMPLETION_RSI_RSP : WarmStartState::WAIT_CHANGE_RSI_RSP;
         it->second.changeRsiCommandMN = currentSUMN;
         it->second.resynchronizedMN = initialMN;
-        it->second.changeRsiMACKId = auth.keyId;
+        it->second.changeRsiMACKId = (uint16_t)macTekItem.kId();
         it->second.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
     }
 
-    m_network->subscriberOperations().start(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_CHANGERSI, llId, 0U);
+    if (!completion)
+        m_network->subscriberOperations().start(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_CHANGERSI, llId, 0U);
+    else
+        LogInfoEx(LOG_P25, P25_KMM_STR ", generated rekey completion Change-RSI Command, RSI = %u, headerMN = %u, initialMN = %u, macKId = $%04X", kmmRSI, currentSUMN, initialMN, (uint16_t)macTekItem.kId());
 
     if (payloadSize != nullptr)
         *payloadSize = frameLength;
@@ -2251,6 +2843,23 @@ UInt8Array P25OTARService::write_KMM_Changeover_Command(uint32_t llId, uint32_t 
     uint8_t macTek[P25DEF::MAX_ENC_KEY_LENGTH_BYTES] = { 0U };
     macTekItem.getKey(macTek);
     outKmm.generateMAC(macTek, encoded.get());
+
+    // retain the encoded command so an unanswered Changeover can be retransmitted
+    // without abandoning an otherwise completed rekey
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto it = m_warmStartTransactions.find(kmmRSI);
+        if (it != m_warmStartTransactions.end() && it->second.state == WarmStartState::WAIT_CHANGEOVER_RSP) {
+            it->second.changeoverFrame.assign(encoded.get(), encoded.get() + frameLength);
+            it->second.changeoverMN = mn;
+            it->second.changeoverRetries = 0U;
+            it->second.changeoverEncrypted = false;
+            it->second.changeoverAlgId = 0U;
+            it->second.changeoverKId = 0U;
+            it->second.llId = llId;
+            it->second.deadline = monotonicMilliseconds() + CHANGEOVER_RETRY_TIMEOUT_MS;
+        }
+    }
 
     if (payloadSize != nullptr)
         *payloadSize = frameLength;

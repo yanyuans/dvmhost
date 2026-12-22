@@ -542,3 +542,32 @@ The corresponding host-side change in `Network.cpp` / `Network.h` / `Host.Config
 ### Deployment note
 
 No credentials, API tokens, or site-specific configuration files are included in this branch.
+
+
+### Update 2026-12-22: OTAR/KMM, SNDCP v3, REST API
+
+- `src/fne/network/P25OTARService.cpp`, `.h`
+  - Warm-Start transaction waits for the full `Rekey` exchange; timeout no longer
+    aborts the Rekey silently. Added `WarmStartTransaction` timeouts, MN tracking
+    for Change-RSI, Changeover/Change-RSI state handling, ACK/RSP handling and
+    outer-encryption context resolution for local KMM messages.
+- `src/common/p25/kmm/KMMFactory.cpp`, `KMMUnableToDecrypt.cpp`
+  - Factory tolerates the optional reverse-warm-start body; UnableToDecrypt
+    parses variable-length key payloads/KIDs safely (bounded key length).
+- `src/common/p25/sndcp/SNDCPCtxActRequest.cpp`, `SNDCPCtxActAccept.cpp/.h`
+  - SNDCP context activation v3 layout: NSAPI/DSUT/MDPCO fields, IPv4 address
+    decoded/encoded explicitly, priority carried in Accept.
+- `src/fne/CryptoContainer.cpp`
+  - Safer base64/salt handling, explicit key/IV buffers, crash-safe inner
+    container parsing (null checks).
+- `src/fne/network/SubscriberOperationStore.cpp`
+  - Stored operations upgraded with context/id fields and timeout handling.
+- `src/fne/network/callhandler/TagP25Data.cpp`
+  - `IOSP_ACK_RSP` handling and extra TSDU logging.
+- `src/fne/network/callhandler/packetdata/P25PacketData.cpp`, `.h`
+  - SNDCP v3 channel grant/recovery: on-channel timer, LLC ACK timeout,
+    pending NS tracking, reassembly by auxiliary ES / SAP, DTMF/utility hooks,
+    data link ready flag, context activation priority.
+- `src/fne/restapi/RESTAPI.cpp`, `.h`, `RESTDefines.h`
+  - New RID status endpoint (`FNE_GET_P25_RID_STATUS`), caller-alert fixes,
+    extra OK payload for call alert.

@@ -130,6 +130,23 @@ int findXmlStart(const uint8_t* buffer, uint32_t len)
  * @param target 
  * @return int 
  */
+// KFDTOOL_EKC_XMLENC_FIX: strip XML whitespace/newlines from base64 text
+std::string stripBase64Whitespace(const char* value)
+{
+    std::string out;
+    if (value == nullptr) {
+        return out;
+    }
+    for (const char* p = value; *p != '\0'; p++) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        out.push_back((char)c);
+    }
+    return out;
+}
+
 int findLastChar(const uint8_t* buffer, uint32_t len, char target) 
 {
     if (buffer == nullptr) {
@@ -587,7 +604,15 @@ bool CryptoContainer::load()
                 ::LogError(LOG_HOST, "Error opening EKC: failed to process XML");
                 return false;
             }
-            int8_t saltBufLen = base64Decode(saltNode->value(), &salt);
+            std::string saltText = stripBase64Whitespace(saltNode->value());
+            std::vector<char> saltStorage(saltText.begin(), saltText.end());
+            saltStorage.push_back('\0');
+            int saltBufLen = base64Decode(saltStorage.data(), &salt);
+            if (saltBufLen <= 0) {
+                free(salt);
+                ::LogError(LOG_HOST, "Error opening EKC: invalid key derivation salt");
+                return false;
+            }
 
             // retrieve interation count
             int32_t iterationCount = 0;
@@ -608,16 +633,26 @@ bool CryptoContainer::load()
             keyLength = ::strtoul(keyLenNode->value(), NULL, 10);
 
             // generate crypto key to decrypt inner container
+            // KFDTOOL_EKC_XMLENC_FIX: XML Encryption (kfdekc/KFDtool EKC) derives a 32-byte
+            // AES-256 key with PBKDF2-HMAC-SHA512 and stores the random 16-byte IV as the
+            // first block of CipherValue; it does not derive the IV from PBKDF2.
+            if (keyLength != 32) {
+                free(salt);
+                ::LogError(LOG_HOST, "Error opening EKC: unsupported key length, expected 32 got %d", keyLength);
+                return false;
+            }
+            if (iterationCount <= 0) {
+                free(salt);
+                ::LogError(LOG_HOST, "Error opening EKC: invalid iteration count");
+                return false;
+            }
+
             uint8_t key[EVP_MAX_KEY_LENGTH];
             ::memset(key, 0x00U, EVP_MAX_KEY_LENGTH);
-            uint8_t iv[EVP_MAX_IV_LENGTH];
-            ::memset(iv, 0x00U, EVP_MAX_IV_LENGTH);
-
-            uint8_t keyIv[EVP_MAX_KEY_LENGTH + EVP_MAX_IV_LENGTH];
-            ::memset(keyIv, 0x00U, EVP_MAX_KEY_LENGTH + EVP_MAX_IV_LENGTH);
-            if (PKCS5_PBKDF2_HMAC(m_password.c_str(), m_password.size(), salt, saltBufLen, iterationCount, EVP_sha512(), keyLength + EVP_MAX_IV_LENGTH, keyIv)) {
-                ::memcpy(key, keyIv, keyLength);
-                ::memcpy(iv, keyIv + keyLength, EVP_MAX_IV_LENGTH);
+            if (!PKCS5_PBKDF2_HMAC(m_password.c_str(), (int)m_password.size(), salt, saltBufLen, iterationCount, EVP_sha512(), keyLength, key)) {
+                free(salt);
+                ::LogError(LOG_HOST, "Error opening EKC: failed to derive key");
+                return false;
             }
             free(salt); // base64Decode allocates memory with malloc()
 
@@ -639,13 +674,27 @@ bool CryptoContainer::load()
                 return false;
             }
 
+            std::string cipherText = stripBase64Whitespace(cipherValue->value());
+            std::vector<char> cipherStorage(cipherText.begin(), cipherText.end());
+            cipherStorage.push_back('\0');
             uint8_t* innerContainerCrypted = nullptr;
-            int innerContainerLen = base64Decode(cipherValue->value(), &innerContainerCrypted);
+            int rawCryptedLen = base64Decode(cipherStorage.data(), &innerContainerCrypted);
+            if (rawCryptedLen < 32 || ((rawCryptedLen - 16) % 16) != 0) {
+                free(innerContainerCrypted);
+                ::memset(key, 0x00U, sizeof(key));
+                ::LogError(LOG_HOST, "Error opening EKC: invalid encrypted payload length, len = %d", rawCryptedLen);
+                return false;
+            }
 
-            // decrypt inner container
+            // decrypt inner container (first 16 octets are the IV, remainder is AES-256-CBC)
+            uint8_t iv[EVP_MAX_IV_LENGTH];
+            ::memset(iv, 0x00U, EVP_MAX_IV_LENGTH);
+            ::memcpy(iv, innerContainerCrypted, AES::BLOCK_BYTES_LEN);
+            int innerContainerLen = rawCryptedLen - (int)AES::BLOCK_BYTES_LEN;
             AES aes = AES(AESKeyLength::AES_256);
-            uint8_t* innerContainer = aes.decryptCBC(innerContainerCrypted, innerContainerLen, key, iv);
+            uint8_t* innerContainer = aes.decryptCBC(innerContainerCrypted + AES::BLOCK_BYTES_LEN, innerContainerLen, key, iv);
             free(innerContainerCrypted); // base64Decode allocates memory with malloc()
+            ::memset(key, 0x00U, sizeof(key));
             if (innerContainer == nullptr) {
                 ::LogError(LOG_HOST, "Error opening EKC: failed to decrypt inner container");
                 return false;
@@ -653,7 +702,7 @@ bool CryptoContainer::load()
 
             int xmlFirstTagChar = findXmlStart(innerContainer, innerContainerLen);
             int xmlLastTagChar = findLastChar(innerContainer, innerContainerLen, '>');
-            if (xmlFirstTagChar < 0 || xmlLastTagChar < xmlFirstTagChar || xmlLastTagChar >= innerContainerLen - 1) {
+            if (xmlFirstTagChar < 0 || xmlLastTagChar < xmlFirstTagChar || xmlLastTagChar >= innerContainerLen) {
                 delete[] innerContainer;
                 ::LogError(LOG_HOST, "Error opening EKC: decrypted inner container does not contain valid XML framing");
                 return false;

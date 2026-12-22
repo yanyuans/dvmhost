@@ -205,9 +205,9 @@ std::unique_ptr<KMMFrame> KMMFactory::create(const uint8_t* data, uint32_t len)
     case KMM_MessageType::ZEROIZE_RSP:
         break;
     case KMM_MessageType::UNABLE_TO_DECRYPT:
-        // the optional reverse-warm-start body is not accepted until its full
-        // nested length validation is implemented
-        if (available < 7U || (data[body] & 0x80U) != 0U)
+        // the APX emits a 6-byte body when the optional reverse-warm-start TEK
+        // segment is absent; that optional segment is not accepted yet
+        if (available < 6U || (data[body] & 0x80U) != 0U)
             return nullptr;
         break;
     default:

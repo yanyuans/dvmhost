@@ -42,18 +42,38 @@ bool SNDCPCtxActRequest::decode(const uint8_t* data, uint32_t length)
 
     SNDCPPacket::decodeHeader(data, false);
 
+    const uint8_t version = getSNDCPVersion();
+
     m_nsapi = (uint8_t)((data[1U] >> 4) & 0x0FU);                                   // NSAPI
     m_nat = (uint8_t)((data[1U]) & 0x0FU);                                          // NAT
 
+    uint32_t i = 2U;
     m_ipAddress = 0U;                                                               // IP Address
-    m_ipAddress = data[2U];
-    m_ipAddress = (m_ipAddress << 8) + data[3U];
-    m_ipAddress = (m_ipAddress << 8) + data[4U];
-    m_ipAddress = (m_ipAddress << 8) + data[5U];
+    if (!(version >= 3U && m_nat != SNDCPNAT::IPV4_STATIC_ADDR)) {
+        if (length < (i + 4U))
+            return false;
 
-    m_dsut = (uint8_t)((data[6U] >> 4) & 0x0FU);                                    // Data Subscriber Unit Type
+        m_ipAddress = data[i++];
+        m_ipAddress = (m_ipAddress << 8) + data[i++];
+        m_ipAddress = (m_ipAddress << 8) + data[i++];
+        m_ipAddress = (m_ipAddress << 8) + data[i++];
+    }
 
-    m_mdpco = (uint8_t)(data[9U] & 0x0FU);                                          // MDPCO
+    if (length < (i + 1U))
+        return false;
+    m_dsut = (uint8_t)((data[i++] >> 4) & 0x0FU);                                    // Data Subscriber Unit Type
+
+    if (version >= 3U) {
+        if (length < (i + 8U + 1U))
+            return false;
+        i += 8U;                                                                     // Compression Parameters
+        m_mdpco = (uint8_t)(data[i++] & 0x0FU);                                      // MDPCO
+    }
+    else {
+        if (length < (i + 3U))
+            return false;
+        m_mdpco = (uint8_t)(data[i + 2U] & 0x0FU);                                   // MDPCO
+    }
 
     return true;
 }
