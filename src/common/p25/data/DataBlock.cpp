@@ -20,6 +20,7 @@ using namespace p25::data;
 
 #include <cassert>
 #include <cstring>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 //  Public Class Members
@@ -75,101 +76,61 @@ bool DataBlock::decode(const uint8_t* data, const DataHeader& header, bool noTre
     if (m_fmt == PDUFormatType::CONFIRMED) {
         // decode 3/4 rate Trellis
         try {
-            const uint32_t TRELLIS_34_PATHS = 2048U;
-            uint8_t candidates[TRELLIS_34_PATHS * P25_PDU_CONFIRMED_LENGTH_BYTES];
-            ::memset(candidates, 0x00U, sizeof(candidates));
+            if (expectedSerialNo < -1 || expectedSerialNo > 127)
+                return false;
 
-            uint32_t candidateCnt = 1U;
-            bool truncated = false;
-            if (!noTrellis) {
-                candidateCnt = m_trellis.decode34List(data, candidates, TRELLIS_34_PATHS, truncated);
-                if (candidateCnt == 0U) {
-                    LogError(LOG_P25, "DataBlock::decode(), failed to decode Trellis 3/4 rate coding");
-                    return false;
-                }
-            } else {
-                ::memcpy(candidates, data, P25_PDU_CONFIRMED_LENGTH_BYTES);
+            // The first survivor has the same rank for any list size. Avoid the
+            // large traceback and candidate buffers on the ordinary clean path.
+            if (noTrellis) {
+                ::memcpy(buffer, data, sizeof(buffer));
+            } else if (!m_trellis.decode34(data, buffer)) {
+                return false;
             }
 
             uint16_t crc = 0U;
             uint16_t calculated = 0U;
-            uint32_t selected = 0U;
-            bool valid = false;
-            bool serialMatched = false;
-            uint32_t fallbackSelected = 0U;
-            uint16_t fallbackCrc = 0U;
-            uint16_t fallbackCalculated = 0U;
-            bool fallbackValid = false;
-            for (uint32_t i = 0U; i < candidateCnt; i++) {
-                uint16_t candidateCRC = 0U;
-                uint16_t candidateCalc = 0U;
-                const bool candidateValid = checkConfirmedCRC9(candidates + i * P25_PDU_CONFIRMED_LENGTH_BYTES, candidateCRC, candidateCalc);
-                if (!candidateValid)
-                    continue;
+            const bool knownSerial = expectedSerialNo >= 0;
+            const bool valid = checkConfirmedCRC9(buffer, crc, calculated);
+            if (!valid || (knownSerial && (buffer[0U] >> 1) != expectedSerialNo)) {
+                if (noTrellis)
+                    return false;
 
-                if (!fallbackValid) {
-                    fallbackSelected = i;
-                    fallbackCrc = candidateCRC;
-                    fallbackCalculated = candidateCalc;
-                    fallbackValid = true;
-                    if (expectedSerialNo < 0) {
-                        selected = i;
-                        crc = candidateCRC;
-                        calculated = candidateCalc;
-                        valid = true;
+                // Without a block index only ties are eligible. Searching
+                // thousands of non-tied paths with CRC-9 alone admits noise.
+                const uint32_t limit = knownSerial ? edac::TRELLIS_34_MAX_RANKED_PATHS : edac::TRELLIS_34_MAX_LIST_PATHS;
+                std::vector<uint8_t> candidates(limit * P25_PDU_CONFIRMED_LENGTH_BYTES);
+                bool truncated = false;
+                const uint32_t count = knownSerial ?
+                    m_trellis.decode34Ranked(data, candidates.data(), limit, truncated) :
+                    m_trellis.decode34List(data, candidates.data(), limit, truncated);
+
+                uint32_t selected = 1U;
+                for (; selected < count; selected++) {
+                    const uint8_t* candidate = candidates.data() + selected * P25_PDU_CONFIRMED_LENGTH_BYTES;
+                    if (knownSerial && (candidate[0U] >> 1) != expectedSerialNo)
+                        continue;
+                    if (checkConfirmedCRC9(candidate, crc, calculated)) {
+                        ::memcpy(buffer, candidate, sizeof(buffer));
                         break;
                     }
                 }
 
-                const uint8_t candidateSerial = (candidates[i * P25_PDU_CONFIRMED_LENGTH_BYTES] & 0xFEU) >> 1;
-                if (candidateSerial == (uint8_t)expectedSerialNo) {
-                    selected = i;
-                    crc = candidateCRC;
-                    calculated = candidateCalc;
-                    valid = true;
-                    serialMatched = true;
-                    break;
+                if (selected >= count) {
+                    LogWarning(LOG_P25, "PDU, no matching confirmed block, serial = %d, candidates = %u, truncated = %u",
+                        expectedSerialNo, count, truncated ? 1U : 0U);
+                    return false;
                 }
+                LogDebug(LOG_P25, "PDU, confirmed block recovered, candidate %u of %u", selected + 1U, count);
             }
-
-            // a CRC-9 collision can put a wrong candidate ahead of the real block;
-            // the block serial number is a second independent 7-bit check, so use
-            // the first CRC-9 candidate with the expected serial number when present
-            if (!valid && fallbackValid) {
-                selected = fallbackSelected;
-                crc = fallbackCrc;
-                calculated = fallbackCalculated;
-                valid = true;
-            }
-
-            ::memcpy(buffer, candidates + selected * P25_PDU_CONFIRMED_LENGTH_BYTES,
-                P25_PDU_CONFIRMED_LENGTH_BYTES);
 
 #if DEBUG_P25_PDU_DATA
             Utils::dump(1U, "P25, DataBlock::decode(), Confirmed PDU Data Block", buffer, P25_PDU_CONFIRMED_LENGTH_BYTES);
 #endif
 
-            if (!valid) {
-                if (truncated) {
-                    LogWarning(LOG_P25, "PDU, fmt = $%02X, Trellis 3/4 rate candidate list truncated before CRC-9 match", m_fmt);
-                }
-                LogError(LOG_P25, "PDU, fmt = $%02X, invalid crc = $%04X != $%04X (computed)", m_fmt, crc, calculated);
-                return false;
-            }
-
             m_serialNo = (buffer[0] & 0xFEU) >> 1;                                          // Confirmed Data Serial No.
 
             ::memset(m_data, 0x00U, P25_PDU_CONFIRMED_DATA_LENGTH_BYTES);
             ::memcpy(m_data, buffer + 2U, P25_PDU_CONFIRMED_DATA_LENGTH_BYTES);             // Payload Data
-
-            if (selected != 0U) {
-                LogDebug(LOG_P25, "PDU, fmt = $%02X, Trellis 3/4 rate tie resolved by CRC-9%s, candidate %u of %u",
-                    m_fmt, serialMatched ? " and serial number" : "", selected + 1U, candidateCnt);
-            }
-            if (expectedSerialNo >= 0 && !serialMatched) {
-                LogWarning(LOG_P25, "PDU, fmt = $%02X, no CRC-9 candidate matched serial number %u, using fallback candidate %u of %u",
-                    m_fmt, (uint32_t)expectedSerialNo, selected + 1U, candidateCnt);
-            }
 
 #if DEBUG_P25_PDU_DATA
             LogDebug(LOG_P25, "PDU, fmt = $%02X, crc = $%04X, calculated = $%04X", m_fmt, crc, calculated);

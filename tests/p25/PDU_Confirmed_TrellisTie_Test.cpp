@@ -53,6 +53,13 @@ TEST_CASE("P25 confirmed PDU resolves an over-the-air Trellis tie", "[p25][pdu][
         REQUIRE(block.decode(raw[i], header));
         REQUIRE(block.getSerialNo() == i);
         block.getData(userData + i * P25_PDU_CONFIRMED_DATA_LENGTH_BYTES);
+
+        DataBlock indexed;
+        REQUIRE(indexed.decode(raw[i], header, false, static_cast<int16_t>(i)));
+        REQUIRE(indexed.getSerialNo() == i);
+        uint8_t bytes[P25_PDU_CONFIRMED_DATA_LENGTH_BYTES];
+        indexed.getData(bytes);
+        REQUIRE(::memcmp(bytes, userData + i * sizeof(bytes), sizeof(bytes)) == 0);
     }
 
     REQUIRE(::memcmp(userData + P25_PDU_CONFIRMED_DATA_LENGTH_BYTES, expectedBlock1,
@@ -74,4 +81,29 @@ TEST_CASE("P25 confirmed PDU rejects corruption without a CRC-valid best candida
 
     DataBlock decodedBlock;
     REQUIRE_FALSE(decodedBlock.decode(encoded, confirmedHeader()));
+}
+
+TEST_CASE("Confirmed PDU validates serial numbers with and without Trellis", "[p25][pdu][trellis]") {
+    const DataHeader header = confirmedHeader();
+    uint8_t payload[P25_PDU_CONFIRMED_DATA_LENGTH_BYTES] = { 0x5AU, 0xC3U };
+    DataBlock encoded;
+    encoded.setFormat(PDUFormatType::CONFIRMED);
+    encoded.setData(payload);
+    DataBlock decoded;
+    for (const uint8_t serial : { 0U, 127U }) {
+        encoded.setSerialNo(serial);
+        for (const bool raw : { false, true }) {
+            uint8_t data[P25_PDU_FEC_LENGTH_BYTES] = {};
+            encoded.encode(data, raw);
+            REQUIRE(decoded.decode(data, header, raw, serial));
+            REQUIRE(decoded.getSerialNo() == serial);
+            REQUIRE_FALSE(decoded.decode(data, header, raw, 128));
+            REQUIRE_FALSE(decoded.decode(data, header, raw, -2));
+            REQUIRE_FALSE(decoded.decode(data, header, raw, 42));
+            if (raw) {
+                data[1U] ^= 1U;
+                REQUIRE_FALSE(decoded.decode(data, header, true, serial));
+            }
+        }
+    }
 }

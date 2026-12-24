@@ -607,7 +607,12 @@ TEST_CASE("UDP sendmmsg compatibility wrapper returns a datagram count", "[netwo
     REQUIRE(first.valid());
     REQUIRE(second.valid());
 
-    NativeSocket sender = ::socket(AF_INET, SOCK_DGRAM, 0);
+#if defined(_WIN32)
+    constexpr SOCKET INVALID_NATIVE_SOCKET = INVALID_SOCKET;
+#else
+    constexpr int INVALID_NATIVE_SOCKET = -1;
+#endif
+    const auto sender = ::socket(AF_INET, SOCK_DGRAM, 0);
     REQUIRE(sender != INVALID_NATIVE_SOCKET);
 
     const std::string firstPayload = "compatibility-one";

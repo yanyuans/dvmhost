@@ -11,6 +11,11 @@
 cmake_minimum_required(VERSION 3.16.0)
 set(CMAKE_EXPORT_COMPILE_COMMANDS on) 
 
+option(ENABLE_P25_IMMEDIATE_FIFO "Use the 0x3A P25 priority FIFO on compatible serial modems" OFF)
+if (ENABLE_P25_IMMEDIATE_FIFO)
+    add_compile_definitions(ENABLE_P25_IMMEDIATE_FIFO)
+endif ()
+
 option(ENABLE_TESTS "Enable compilation of test suite" off)
 message(CHECK_START "Enable compilation of test suite")
 if (ENABLE_TESTS)

@@ -54,7 +54,8 @@ namespace p25
              * @brief Decodes P25 PDU data block.
              * @param[in] data Buffer containing a PDU data block to decode.
              * @param header P25 PDU data header.
-             * @param noTrellis Flag indicating not to perform Trellis encoding.
+             * @param noTrellis Input is already decoded.
+             * @param expectedSerialNo Confirmed block index (0..127), or -1 when unknown.
              * @returns bool True, if PDU data block decoded, otherwise false.
              */
             bool decode(const uint8_t* data, const DataHeader& header, bool noTrellis = false, int16_t expectedSerialNo = -1);

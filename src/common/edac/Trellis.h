@@ -31,6 +31,8 @@ namespace edac
      */
 
     const uint32_t TRELLIS_34_MAX_LIST_PATHS = 32U;          // Maximum number of candidate paths returned by the 3/4 rate Trellis list decoder.
+    /** @brief Extended search limit for confirmed blocks with an expected serial number. */
+    const uint32_t TRELLIS_34_MAX_RANKED_PATHS = 2048U;
     const uint32_t TRELLIS_34_PAYLOAD_LENGTH_BYTES = 18U;   // Length in bytes of one decoded 3/4 rate Trellis payload.
 
     /** @} */
@@ -75,6 +77,15 @@ namespace edac
          * @returns uint32_t Number of candidates written, or zero when maxPaths is invalid.
          */
         uint32_t decode34List(const uint8_t* data, uint8_t* payloads, uint32_t maxPaths, bool& truncated, bool skipSymbols = false);
+        /**
+         * @brief Returns 3/4 rate candidates in metric order, including non-tied paths.
+         * @param[in] data P25 Trellis symbol bytes.
+         * @param[out] payloads Buffer of maxPaths * TRELLIS_34_PAYLOAD_LENGTH_BYTES bytes.
+         * @param maxPaths Number of paths from 1 through TRELLIS_34_MAX_RANKED_PATHS.
+         * @param[out] truncated True if an equally best candidate was omitted.
+         * @returns uint32_t Number of candidates written, or zero for an invalid limit.
+         */
+        uint32_t decode34Ranked(const uint8_t* data, uint8_t* payloads, uint32_t maxPaths, bool& truncated);
         /**
          * @brief Encodes 3/4 rate Trellis.
          * @param[in] payload Input bytes.
@@ -155,12 +166,12 @@ namespace edac
          * @brief Runs a bounded list Viterbi decode of the 3/4 rate Trellis.
          * @param[in] dibits Deinterleaved received dibits.
          * @param[out] payloads Output buffer for maxPaths decoded payloads.
-         * @param[out] metrics Path metric for each returned candidate.
+         * @param bestOnly Restrict output to paths tied for the best metric.
          * @param maxPaths Number of survivors retained per state.
          * @param[out] truncated True if an equal-metric survivor was discarded.
          * @returns uint32_t Number of candidates written.
          */
-        uint32_t viterbi34(const int8_t* dibits, uint8_t* payloads, uint32_t* metrics, uint32_t maxPaths,
+        uint32_t viterbi34(const int8_t* dibits, uint8_t* payloads, bool bestOnly, uint32_t maxPaths,
             bool& truncated) const;
         /**
          * @brief Runs a Viterbi decode of the 1/2 rate Trellis.
