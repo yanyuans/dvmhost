@@ -68,14 +68,6 @@ namespace network
         uint16_t restApiPort;                   //!< REST API Port
         /** @} */
 
-        /** @name P25 Cluster Data */
-        uint32_t p25NetId;                      //!< P25 WACN / Network ID
-        uint32_t sysId;                         //!< P25 System ID
-        uint8_t p25RfssId;                      //!< P25 RFSS ID
-        uint8_t siteId;                         //!< P25 Site ID
-        uint32_t p25NAC;                        //!< P25 Network Access Code
-        /** @} */
-
         /** @name Flags */
         bool isConventional;                    //!< Flag indicating peer is a conventional peer.
         /** @} */
@@ -316,15 +308,6 @@ namespace network
          */
         void setMetadata(const std::string& identity, uint32_t rxFrequency, uint32_t txFrequency, float txOffsetMhz, float chBandwidthKhz,
             uint8_t channelId, uint32_t channelNo, uint32_t power, float latitude, float longitude, int height, const std::string& location);
-        /**
-         * @brief Sets P25 cluster identity metadata reported to the FNE.
-         * @param p25NetId P25 WACN / Network ID.
-         * @param sysId P25 System ID.
-         * @param p25RfssId P25 RFSS ID.
-         * @param siteId P25 Site ID.
-         * @param p25NAC P25 Network Access Code.
-         */
-        void setP25ClusterMetadata(uint32_t p25NetId, uint32_t sysId, uint8_t p25RfssId, uint8_t siteId, uint32_t p25NAC);
         /**
          * @brief Sets REST API configuration settings from the modem.
          * @param password REST API Password.

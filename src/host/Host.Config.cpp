@@ -1045,7 +1045,6 @@ bool Host::createNetwork()
         });
         m_network->setMetadata(m_identity, m_rxFrequency, m_txFrequency, entry.txOffsetMhz(), entry.chBandwidthKhz(), m_channelId, m_channelNo,
             m_power, m_latitude, m_longitude, m_height, m_location);
-        m_network->setP25ClusterMetadata(m_p25NetId, m_sysId, m_p25RfssId, m_siteId, m_p25NAC);
 
         if (restApiEnable) {
             m_network->setRESTAPIData(restApiPassword, restApiPort);

@@ -571,3 +571,26 @@ No credentials, API tokens, or site-specific configuration files are included in
 - `src/fne/restapi/RESTAPI.cpp`, `.h`, `RESTDefines.h`
   - New RID status endpoint (`FNE_GET_P25_RID_STATUS`), caller-alert fixes,
     extra OK payload for call alert.
+
+### Update 2026-12-24: KMF/OTAR remote operations stabilization
+
+- `src/fne/network/P25OTARService.cpp`, `.h`
+  - DLI transaction timeouts retuned for interactive KMF use: rekey DLI wait 90 s,
+    attempt interval 15 s, max 8 attempts, page interval 15 s; remote command DLI
+    wait 60 s, page interval 10 s.
+  - A new remote rekey or remote command supersedes a previous one still in
+    WAIT_CHANNEL / WAIT_DLI_HELLO, and a queued rekey without an active warm-start
+    is replaced instead of rejected.
+  - When re-paging on a data channel the next DLI Hello attempt is reset so a fresh
+    Hello is sent as soon as the radio is back on channel.
+  - Key inventory: active-key list (0xFD) NAK now completes the inventory with the
+    keyset lists already collected instead of failing the whole operation.
+- `src/fne/restapi/RESTAPI.cpp`
+  - KMF zeroize endpoint (`PUT /p25/kmf/zeroize`, requires `confirm: true`) and
+    `zeroizeOk` in the command status payload.
+- `src/fne/HostFNE.cpp`, `src/fne/network/TrafficNetwork.cpp`, `src/fne/network/callhandler/*`,
+  `src/fne/network/callhandler/packetdata/*`
+  - SNDCP data channel handling, downlink retransmits, channel grant/recovery and
+    subscriber operation store updates accumulated during OTAR debugging.
+- `src/common/network/*`, `src/common/p25/*`, `src/host/*`
+  - Shared host/common updates carried along with the FNE tree.

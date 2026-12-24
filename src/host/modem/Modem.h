@@ -177,7 +177,6 @@ namespace modem
         CMD_P25_DATA = 0x31U,               //!< Project 25 Data
         CMD_P25_LOST = 0x32U,               //!< Project 25 Data Lost
         CMD_P25_CLEAR = 0x33U,              //!< Project 25 Clear Buffer
-        CMD_P25_DATA_IMM = 0x3AU,           //!< Project 25 Immediate Priority Data
 
         CMD_P25_P2_DATA1 = 0x34U,            //!< Project 25 Phase 2 Data Slot 1
         CMD_P25_P2_LOST1 = 0x35U,            //!< Project 25 Phase 2 Data Lost Slot 1

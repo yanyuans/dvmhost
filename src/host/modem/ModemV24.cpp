@@ -469,7 +469,7 @@ int ModemV24::write(const uint8_t* data, uint32_t length, bool imm)
         modemCommand = data[3U];
     }
 
-    if (modemCommand == CMD_P25_DATA || modemCommand == CMD_P25_DATA_IMM) {
+    if (modemCommand == CMD_P25_DATA) {
         const uint32_t commandOffset = data[0U] == DVM_LONG_FRAME_START ? 3U : 2U;
         if (length <= commandOffset)
             return 0;
@@ -480,7 +480,6 @@ int ModemV24::write(const uint8_t* data, uint32_t length, bool imm)
         // preserve the historical converter layout: command byte at offset 0,
         // modem-reserved byte at offset 1, and CAI data at offset 2
         ::memcpy(buffer, data + commandOffset, p25Length);
-        buffer[0U] = CMD_P25_DATA;
 
         if (m_useTIAFormat)
             convertFromAirTIA(buffer, p25Length, imm);

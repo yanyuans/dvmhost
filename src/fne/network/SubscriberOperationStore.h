@@ -73,6 +73,10 @@ namespace network
             GRP_AFFIL = 13U,        //!< Group affiliation request.
 
             CALL_ALERT_ACK = 14U,   //!< Call alert acknowledgement.
+
+            KMM_INVENTORY = 15U,    //!< Key management inventory request.
+            KMM_ZEROIZE = 16U,      //!< Key management zeroize request.
+            KMM_MODIFY_KEY = 17U,   //!< Key management modify key request.
         };
 
         /**

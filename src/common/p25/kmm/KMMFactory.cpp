@@ -19,6 +19,33 @@ using namespace p25::kmm;
 
 #include <cassert>
 
+namespace
+{
+    /**
+     * @brief Represents a KMM frame that only decodes the common header.
+     * @ingroup p25_kmm
+     */
+    class KMMHeaderOnlyFrame final : public p25::kmm::KMMFrame {
+    public:
+        /**
+         * @brief Decodes the KMM frame header from the provided data.
+         * @param data The raw data containing the KMM frame.
+         * @returns bool True if the header was decoded, otherwise false.
+         */
+        bool decode(const uint8_t* data) override
+        {
+            if (data == nullptr)
+                return false;
+            return decodeHeader(data);
+        }
+        /**
+         * @brief Encodes the KMM frame (not supported).
+         * @param data Buffer to encode KMM frame data to.
+         */
+        void encode(uint8_t*) override { }
+    };
+}
+
 // ---------------------------------------------------------------------------
 //  Public Class Members
 // ---------------------------------------------------------------------------
@@ -51,31 +78,10 @@ std::unique_ptr<KMMFrame> KMMFactory::create(const uint8_t* data)
     case KMM_MessageType::INVENTORY_CMD:
         return decode(new KMMInventoryCommand(), data);
     case KMM_MessageType::INVENTORY_RSP:
-        {
-            std::unique_ptr<KMMFrame> frame = decode(new KMMInventoryResponseHeader(), data);
-            if (frame == nullptr) {
-                break;
-            }
-
-            KMMInventoryResponseHeader* header = static_cast<KMMInventoryResponseHeader*>(frame.get());
-            if (header == nullptr) {
-                break;
-            }
-
-            switch (header->getInventoryType()) {
-            case KMM_InventoryType::LIST_ACTIVE_KEYSET_IDS:
-            case KMM_InventoryType::LIST_INACTIVE_KEYSET_IDS:
-                return decode(new KMMInventoryResponseListKeysets(), data);
-            case KMM_InventoryType::LIST_ACTIVE_KEY_IDS:
-            case KMM_InventoryType::LIST_INACTIVE_KEY_IDS:
-                return decode(new KMMInventoryResponseListKeyIDs(), data);
-
-            default:
-                LogError(LOG_P25, "KMMFactory::create(), unknown KMM inventory type value, inventoryType = $%02X", header->getInventoryType());
-                break;
-            }
-        }
-        break;
+        // KFDtool/APX and legacy DVM inventory responses use overlapping type codes
+        // with different body layouts. The legacy list decoders are not bounds safe,
+        // so decode only the common header and let the caller parse the raw body.
+        return decode(new KMMHeaderOnlyFrame(), data);
     case KMM_MessageType::MODIFY_KEY_CMD:
         return decode(new KMMModifyKey(), data);
     case KMM_MessageType::NAK:
@@ -161,14 +167,32 @@ std::unique_ptr<KMMFrame> KMMFactory::create(const uint8_t* data, uint32_t len)
         if (available < 1U)
             return nullptr;
         break;
+    case KMM_MessageType::INVENTORY_RSP:
+        // the response body layout depends on the inventory type and the legacy
+        // decoders are not bounds safe; require a complete inventory header and
+        // return the common header only -- callers parse the raw body
+        if (available < 3U)
+            return nullptr;
+        return decode(new KMMHeaderOnlyFrame(), data);
     case KMM_MessageType::DEREG_CMD:
     case KMM_MessageType::REG_CMD:
         if (available < 4U)
             return nullptr;
         break;
-    case KMM_MessageType::NAK:
-        if (available < 4U)
+    case KMM_MessageType::MODIFY_KEY_CMD:
+        // standard TIA-102.AACA / KFDtool Modify-Key body is at least 9 octets
+        // (decryption instruction format through key count); the legacy
+        // DVM-internal KMMModifyKey decoder is not used on the air-facing path
+        if (available < 9U)
             return nullptr;
+        return decode(new KMMHeaderOnlyFrame(), data);
+    case KMM_MessageType::NAK:
+        if (available < 2U)
+            return nullptr;
+        if (available < 4U)
+            // short NAK (acknowledged message ID + status only); the legacy decoder
+            // expects the full 4-octet body, so return the common header only
+            return decode(new KMMHeaderOnlyFrame(), data);
         break;
     case KMM_MessageType::REKEY_ACK:
         if (available < 2U || available < 2U + (uint32_t)data[body + 1U] * 4U)

@@ -247,6 +247,7 @@ void TrafficNetwork::PacketHandler::repeaterConfig(TrafficNetwork* network,
                         std::stringstream peerName;
                         peerName << "PEER " << peerId;
                         network->createPeerAffiliations(peerId, peerName.str());
+                        network->restorePeerState(peerId);
 
                         // spin up a thread and send metadata over to peer
                         network->peerMetadataUpdate(peerId);

@@ -1003,6 +1003,12 @@ bool HostFNE::createVirtualNetworking()
                 LogWarning(LOG_HOST, "Failed to apply VTUN qdisc (programmatic): %s", qdiscKind.c_str());
             }
         }
+
+        // restored SNDCP bindings could not install their routes before the tunnel existed
+        if (m_network != nullptr && m_network->p25TrafficHandler() != nullptr &&
+            m_network->p25TrafficHandler()->packetData() != nullptr) {
+            m_network->p25TrafficHandler()->packetData()->restoreSNDCPRoutes();
+        }
     }
 #endif // !defined(_WIN32)
     return true;

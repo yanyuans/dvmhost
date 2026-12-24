@@ -31,10 +31,14 @@ using namespace fne_restapi;
 #include <cstdlib>
 #include <cassert>
 #include <cstring>
+#include <cerrno>
+#include <cmath>
 
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
+#include <set>
 
 // ---------------------------------------------------------------------------
 //  Macros
@@ -155,6 +159,206 @@ bool parseRequestBody(const HTTPPayload& request, HTTPPayload& reply, json::obje
 
     obj = v.get<json::object>();
     return true;
+}
+
+/**
+ * @brief Helper to read a strict unsigned integer from a JSON object.
+ * @param obj JSON object to read from.
+ * @param key Field name.
+ * @param minValue Minimum allowed value.
+ * @param maxValue Maximum allowed value.
+ * @param[out] value Parsed value.
+ * @returns bool True, if the field exists and is an integral number within range, otherwise false.
+ */
+bool getJsonUInt32(const json::object& obj, const std::string& key, uint32_t minValue, uint32_t maxValue, uint32_t& value)
+{
+    const auto it = obj.find(key);
+    if (it == obj.end()) {
+        return false;
+    }
+
+    const json::value& v = it->second;
+    if (!v.is<double>()) {
+        return false;
+    }
+
+    const double d = v.get<double>();
+    if (!std::isfinite(d) || std::floor(d) != d) {
+        return false;
+    }
+    if (d < (double)minValue || d > (double)maxValue) {
+        return false;
+    }
+
+    value = static_cast<uint32_t>(d);
+    return true;
+}
+
+/**
+ * @brief Helper to parse a positive numeric RID from a URL path match.
+ * @param text Path text to parse.
+ * @param[out] rid Parsed RID.
+ * @returns bool True, if the text is a valid 32-bit RID, otherwise false.
+ */
+bool parsePathRid(const std::string& text, uint32_t& rid)
+{
+    if (text.empty() || text.size() > 10U) {
+        return false;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text.c_str(), &end, 10);
+    if (errno != 0 || end == text.c_str() || *end != '\0') {
+        return false;
+    }
+    if (value == 0UL || (uint64_t)value > 0xFFFFFFFFULL) {
+        return false;
+    }
+
+    rid = static_cast<uint32_t>(value);
+    return true;
+}
+
+/**
+ * @brief Helper to clear sensitive key material in memory.
+ * @param buffer Buffer to clear.
+ * @param length Length of buffer in bytes.
+ */
+void secureZeroBuffer(uint8_t* buffer, size_t length)
+{
+    if (buffer == nullptr) {
+        return;
+    }
+
+    volatile uint8_t* p = buffer;
+    while (length-- > 0U) {
+        *p++ = 0x00U;
+    }
+}
+
+/**
+ * @brief Helper to clear sensitive key material held in a string.
+ * @param value String to clear.
+ */
+void secureZeroString(std::string& value)
+{
+    if (!value.empty()) {
+        secureZeroBuffer(reinterpret_cast<uint8_t*>(&value[0U]), value.size());
+        value.clear();
+    }
+}
+
+/**
+ * @brief Helper to trim leading and trailing ASCII whitespace from a string.
+ * @param value String to trim.
+ * @returns std::string Trimmed string.
+ */
+std::string trimString(const std::string& value)
+{
+    size_t start = 0U;
+    while (start < value.size() && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n')) {
+        start++;
+    }
+
+    size_t end = value.size();
+    while (end > start && (value[end - 1U] == ' ' || value[end - 1U] == '\t' || value[end - 1U] == '\r' || value[end - 1U] == '\n')) {
+        end--;
+    }
+
+    return value.substr(start, end - start);
+}
+
+/**
+ * @brief Helper to convert a hexadecimal character to its numeric value.
+ * @param c Hexadecimal character.
+ * @returns int Numeric value 0-15, or -1 if not a hexadecimal character.
+ */
+int hexNibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+/**
+ * @brief Helper to decode a hexadecimal string into a byte buffer.
+ * @param hex Hexadecimal string.
+ * @param[out] out Output byte buffer.
+ * @param outLength Expected output length in bytes.
+ * @returns bool True, if the string was a valid hexadecimal string of the expected length, otherwise false.
+ */
+bool decodeHexKey(const std::string& hex, uint8_t* out, size_t outLength)
+{
+    if (out == nullptr || hex.size() != (outLength * 2U)) {
+        return false;
+    }
+
+    for (size_t i = 0U; i < outLength; i++) {
+        const int hi = hexNibble(hex[i * 2U]);
+        const int lo = hexNibble(hex[(i * 2U) + 1U]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    return true;
+}
+
+/**
+ * @brief Helper to convert P25OTARService subscriber IP information to JSON.
+ * @param obj JSON object to fill.
+ * @param rid Subscriber RID.
+ * @param info Subscriber IP information.
+ */
+void radioIPInfoToJson(json::object& obj, uint32_t rid, const P25OTARService::RadioIPInfo& info)
+{
+    const bool hasIP = !info.ip.empty();
+    std::string ipSource = info.ipSource;
+    if (!hasIP) {
+        ipSource = "NONE";
+    }
+    else if (ipSource.empty()) {
+        ipSource = "SNDCP";
+    }
+
+    std::string origin = info.origin;
+    if (origin.empty()) {
+        origin = "none";
+    }
+
+    std::string accessModeName = info.accessModeName;
+    if (accessModeName.empty()) {
+        accessModeName = "unknown";
+    }
+
+    obj["rid"].set<uint32_t>(rid);
+    obj["ip"].set<std::string>(info.ip);
+    obj["ipSource"].set<std::string>(ipSource);
+    obj["authorized"].set<bool>(info.authorized);
+    obj["ipAuthorized"].set<bool>(info.authorized);
+    obj["accessMode"].set<uint8_t>(info.accessMode);
+    obj["accessModeName"].set<std::string>(accessModeName);
+    obj["ipAccessMode"].set<std::string>(accessModeName);
+    if (info.hasNSAPI) {
+        obj["nsapi"].set<uint8_t>(info.nsapi);
+        obj["ipNsapi"].set<uint8_t>(info.nsapi);
+    }
+    else {
+        obj["nsapi"] = json::value();
+        obj["ipNsapi"] = json::value();
+    }
+    obj["hasNSAPI"].set<bool>(info.hasNSAPI);
+    obj["origin"].set<std::string>(origin);
+    obj["lastSeen"].set<uint64_t>(info.lastSeen);
 }
 
 /**
@@ -743,6 +947,12 @@ void RESTAPI::initializeEndpoints()
 
     m_dispatcher.match(PUT_P25_RID).put(REST_API_BIND(RESTAPI::restAPI_PutP25RID, this));
     m_dispatcher.match(FNE_PUT_P25_KMF_REKEY).put(REST_API_BIND(RESTAPI::restAPI_PutP25KmfRekey, this));
+    m_dispatcher.match(FNE_PUT_P25_KMF_INVENTORY).put(REST_API_BIND(RESTAPI::restAPI_PutP25KmfInventory, this));
+    m_dispatcher.match(FNE_PUT_P25_KMF_ZEROIZE).put(REST_API_BIND(RESTAPI::restAPI_PutP25KmfZeroize, this));
+    m_dispatcher.match(FNE_PUT_P25_KMF_MODIFY_KEY).put(REST_API_BIND(RESTAPI::restAPI_PutP25KmfModifyKey, this));
+    m_dispatcher.match(FNE_GET_P25_KMF_RADIO_IPS).get(REST_API_BIND(RESTAPI::restAPI_GetP25KmfRadioIPs, this));
+    m_dispatcher.match(FNE_GET_P25_KMF_RADIO_IP, true).get(REST_API_BIND(RESTAPI::restAPI_GetP25KmfRadioIP, this));
+    m_dispatcher.match(FNE_GET_P25_KMF_COMMAND_STATUS, true).get(REST_API_BIND(RESTAPI::restAPI_GetP25KmfCommandStatus, this));
     m_dispatcher.match(FNE_GET_P25_RID_STATUS, true).get(REST_API_BIND(RESTAPI::restAPI_GetP25RIDStatus, this));
 }
 
@@ -3095,13 +3305,24 @@ void RESTAPI::restAPI_PutP25RID(const HTTPPayload& request, HTTPPayload& reply, 
         errorPayload(reply, "OK", HTTPPayload::OK);
         m_network->m_tagP25->write_TSDU_Ext_Func(peerId, ExtendedFunctions::DYN_REGRP_UNLOCK, 0U, dstId);
     }
+    else if (::strtolower(command) == "force-offline" || ::strtolower(command) == "force_offline") {
+        const bool released = m_network->forceOfflineUnit(dstId, peerId);
+        json::object response = json::object();
+        setResponseDefaultStatus(response);
+        response["message"].set<std::string>(released ? "unit forced offline and registrations released" : "unit forced offline; no active registration state found");
+        response["dstId"].set<uint32_t>(dstId);
+        response["released"].set<bool>(released);
+        reply.payload(response);
+    }
     else if (::strtolower(command) == RID_CMD_GAQ) {
+        const uint32_t operationPeerId = peerId != 0U ? peerId : m_network->findPeerUnitReg(dstId);
         errorPayload(reply, "OK", HTTPPayload::OK);
-        m_network->m_tagP25->write_TSDU_Grp_Aff_Q(peerId, dstId);
+        m_network->m_tagP25->write_TSDU_Grp_Aff_Q(operationPeerId, dstId);
     }
     else if (::strtolower(command) == RID_CMD_UREG) {
+        const uint32_t operationPeerId = peerId != 0U ? peerId : m_network->findPeerUnitReg(dstId);
         errorPayload(reply, "OK", HTTPPayload::OK);
-        m_network->m_tagP25->write_TSDU_U_Reg_Cmd(peerId, dstId);
+        m_network->m_tagP25->write_TSDU_U_Reg_Cmd(operationPeerId, dstId);
     }
     else {
         errorPayload(reply, "invalid command");
@@ -3241,5 +3462,458 @@ void RESTAPI::restAPI_GetP25RIDStatus(const HTTPPayload& request, HTTPPayload& r
     response["statusValue"].set<uint16_t>(status.value);
     response["solicited"].set<bool>(status.solicited);
     response["observedAt"].set<uint64_t>(status.observedAt);
+    reply.payload(response);
+}
+
+/* REST API endpoint; implements remote KMM inventory request. */
+
+void RESTAPI::restAPI_PutP25KmfInventory(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    json::object req = json::object();
+    if (!parseRequestBody(request, reply, req)) {
+        return;
+    }
+
+    uint32_t rid = 0U;
+    if (!getJsonUInt32(req, "rid", 1U, 0xFFFFFFFFU, rid)) {
+        errorPayload(reply, "rid was not a valid integer");
+        return;
+    }
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    if (m_network->m_p25OTARService->hasPendingRemoteCommand(rid)) {
+        errorPayload(reply, "a remote command is already in progress for the specified RID");
+        return;
+    }
+
+    if (!m_network->m_p25OTARService->requestInventory(rid)) {
+        errorPayload(reply, "unable to start remote inventory for the specified RID");
+        return;
+    }
+
+    LogInfoEx(LOG_REST, "request to start remote inventory, rid = %u", rid);
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    response["rid"].set<uint32_t>(rid);
+    response["state"].set<std::string>("pending");
+    reply.payload(response);
+}
+
+/* REST API endpoint; implements remote KMM zeroize request. */
+
+void RESTAPI::restAPI_PutP25KmfZeroize(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    json::object req = json::object();
+    if (!parseRequestBody(request, reply, req)) {
+        return;
+    }
+
+    uint32_t rid = 0U;
+    if (!getJsonUInt32(req, "rid", 1U, 0xFFFFFFFFU, rid)) {
+        errorPayload(reply, "rid was not a valid integer");
+        return;
+    }
+
+    // zeroize destroys all key material in the subscriber; require an explicit boolean confirmation
+    if (req.find("confirm") == req.end() || !req["confirm"].is<bool>() || !req["confirm"].get<bool>()) {
+        errorPayload(reply, "zeroize requires explicit \"confirm\": true");
+        return;
+    }
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    if (m_network->m_p25OTARService->hasPendingRemoteCommand(rid)) {
+        errorPayload(reply, "a remote command is already in progress for the specified RID");
+        return;
+    }
+
+    if (!m_network->m_p25OTARService->requestZeroize(rid)) {
+        errorPayload(reply, "unable to start remote zeroize for the specified RID");
+        return;
+    }
+
+    LogWarning(LOG_REST, "request to start remote zeroize, rid = %u", rid);
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    response["rid"].set<uint32_t>(rid);
+    response["state"].set<std::string>("pending");
+    reply.payload(response);
+}
+
+/* REST API endpoint; implements remote KMM modify/erase key request. */
+
+void RESTAPI::restAPI_PutP25KmfModifyKey(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    json::object req = json::object();
+    if (!parseRequestBody(request, reply, req)) {
+        return;
+    }
+
+    uint32_t rid = 0U;
+    if (!getJsonUInt32(req, "rid", 1U, 0xFFFFFFFFU, rid)) {
+        errorPayload(reply, "rid was not a valid integer");
+        return;
+    }
+
+    // resolve the requested action; the canonical field is "action", with "erase" accepted as a convenience
+    bool actionErase = false;
+    bool actionProvided = false;
+    if (req.find("action") != req.end()) {
+        if (!req["action"].is<std::string>()) {
+            errorPayload(reply, "action was not a valid string");
+            return;
+        }
+
+        std::string action = trimString(req["action"].get<std::string>());
+        action = ::strtolower(action);
+        if (action == "erase") {
+            actionErase = true;
+        }
+        else if (action == "modify") {
+            actionErase = false;
+        }
+        else {
+            errorPayload(reply, "action must be 'modify' or 'erase'");
+            return;
+        }
+        actionProvided = true;
+    }
+
+    if (req.find("erase") != req.end()) {
+        if (!req["erase"].is<bool>()) {
+            errorPayload(reply, "erase was not a valid boolean");
+            return;
+        }
+
+        const bool eraseFlag = req["erase"].get<bool>();
+        if (actionProvided) {
+            if (actionErase != eraseFlag) {
+                errorPayload(reply, "action conflicts with erase");
+                return;
+            }
+        }
+        else {
+            actionErase = eraseFlag;
+            actionProvided = true;
+        }
+    }
+
+    if (!actionProvided) {
+        errorPayload(reply, "action must be 'modify' or 'erase'");
+        return;
+    }
+
+    uint32_t keysetIdValue = 0U;
+    if (!getJsonUInt32(req, "keysetId", 1U, 15U, keysetIdValue)) {
+        errorPayload(reply, "keysetId must be an integer between 1 and 15");
+        return;
+    }
+
+    uint32_t slnValue = 0U;
+    if (!getJsonUInt32(req, "sln", 0U, 0xFFFFU, slnValue)) {
+        errorPayload(reply, "sln must be an integer between 0 and 65535");
+        return;
+    }
+
+    uint32_t kidValue = 0U;
+    if (!getJsonUInt32(req, "kid", 0U, 0xFFFFU, kidValue)) {
+        errorPayload(reply, "kid must be an integer between 0 and 65535");
+        return;
+    }
+
+    const uint8_t keysetId = static_cast<uint8_t>(keysetIdValue);
+    const uint16_t sln = static_cast<uint16_t>(slnValue);
+    const uint16_t kid = static_cast<uint16_t>(kidValue);
+
+    const size_t AES256_KEY_BYTES = 32U;
+    uint8_t algId = p25::defines::ALGO_AES_256;
+    if (req.find("algId") != req.end()) {
+        uint32_t algIdValue = 0U;
+        if (!getJsonUInt32(req, "algId", 0U, 0xFFU, algIdValue) || algIdValue != (uint32_t)p25::defines::ALGO_AES_256) {
+            errorPayload(reply, "algId must be 132 (AES-256)");
+            return;
+        }
+        algId = static_cast<uint8_t>(algIdValue);
+    }
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    if (actionErase) {
+        // erase must never carry key material
+        if (req.find("key") != req.end()) {
+            json::value& keyValue = req["key"];
+            if (!keyValue.is<json::null>()) {
+                if (!keyValue.is<std::string>()) {
+                    errorPayload(reply, "erase operation must not include key material");
+                    return;
+                }
+
+                std::string& existingKey = keyValue.get<std::string>();
+                const bool emptyKey = existingKey.empty();
+                secureZeroString(existingKey);
+                if (!emptyKey) {
+                    errorPayload(reply, "erase operation must not include key material");
+                    return;
+                }
+            }
+        }
+
+        LogInfoEx(LOG_REST, "request to start remote key erase, rid = %u, keysetId = %u, sln = %u, kid = %u",
+            rid, (uint32_t)keysetId, (uint32_t)sln, (uint32_t)kid);
+
+        if (m_network->m_p25OTARService->hasPendingRemoteCommand(rid)) {
+            errorPayload(reply, "a remote command is already in progress for the specified RID");
+            return;
+        }
+
+        if (!m_network->m_p25OTARService->requestEraseKey(rid, keysetId, sln, kid)) {
+            errorPayload(reply, "unable to start remote key erase for the specified RID");
+            return;
+        }
+
+        json::object response = json::object();
+        setResponseDefaultStatus(response);
+        response["rid"].set<uint32_t>(rid);
+        response["action"].set<std::string>("erase");
+        response["keysetId"].set<uint8_t>(keysetId);
+        response["sln"].set<uint16_t>(sln);
+        response["kid"].set<uint16_t>(kid);
+        response["state"].set<std::string>("pending");
+        reply.payload(response);
+        return;
+    }
+
+    // modify requires a 64-character hexadecimal AES-256 key
+    if (req.find("key") == req.end() || !req["key"].is<std::string>()) {
+        errorPayload(reply, "key must be a 64 character hexadecimal AES-256 key");
+        return;
+    }
+
+    std::string keyHex = req["key"].get<std::string>();
+    // scrub the parsed body copy as soon as the value is copied out
+    secureZeroString(req["key"].get<std::string>());
+
+    uint8_t keyBytes[AES256_KEY_BYTES];
+    ::memset(keyBytes, 0x00U, sizeof(keyBytes));
+
+    const bool decoded = decodeHexKey(keyHex, keyBytes, AES256_KEY_BYTES);
+    secureZeroString(keyHex);
+    if (!decoded) {
+        secureZeroBuffer(keyBytes, sizeof(keyBytes));
+        errorPayload(reply, "key must be a 64 character hexadecimal AES-256 key");
+        return;
+    }
+
+    LogInfoEx(LOG_REST, "request to start remote key modify, rid = %u, keysetId = %u, sln = %u, kid = %u, algId = $%02X",
+        rid, (uint32_t)keysetId, (uint32_t)sln, (uint32_t)kid, (uint32_t)algId);
+
+    if (m_network->m_p25OTARService->hasPendingRemoteCommand(rid)) {
+        secureZeroBuffer(keyBytes, sizeof(keyBytes));
+        errorPayload(reply, "a remote command is already in progress for the specified RID");
+        return;
+    }
+
+    const bool accepted = m_network->m_p25OTARService->requestModifyKey(rid, keysetId, sln, kid, algId,
+        keyBytes, static_cast<uint32_t>(sizeof(keyBytes)));
+
+    secureZeroBuffer(keyBytes, sizeof(keyBytes));
+
+    if (!accepted) {
+        errorPayload(reply, "unable to start remote key modify for the specified RID");
+        return;
+    }
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    response["rid"].set<uint32_t>(rid);
+    response["action"].set<std::string>("modify");
+    response["keysetId"].set<uint8_t>(keysetId);
+    response["sln"].set<uint16_t>(sln);
+    response["kid"].set<uint16_t>(kid);
+    response["state"].set<std::string>("pending");
+    reply.payload(response);
+}
+
+/* REST API endpoint; retrieves the SNDCP/RID IP information for a subscriber. */
+
+void RESTAPI::restAPI_GetP25KmfRadioIP(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    uint32_t rid = 0U;
+    if (match.size() < 2U || !parsePathRid(match[1U].str(), rid)) {
+        errorPayload(reply, "RID was not a valid integer");
+        return;
+    }
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    P25OTARService::RadioIPInfo info;
+    m_network->m_p25OTARService->getRadioIPInfo(rid, info);
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    radioIPInfoToJson(response, rid, info);
+    reply.payload(response);
+}
+
+/* REST API endpoint; retrieves the SNDCP/RID IP information for all known subscribers. */
+
+void RESTAPI::restAPI_GetP25KmfRadioIPs(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    std::set<uint32_t> rids;
+    RadioIdLookup* lookup = (m_network->m_ridLookup != nullptr) ? m_network->m_ridLookup : m_ridLookup;
+    if (lookup != nullptr) {
+        const std::unordered_map<uint32_t, RadioId> table = lookup->table();
+        for (const auto& entry : table) {
+            if (entry.first == 0U || entry.second.radioDefault()) {
+                continue;
+            }
+            rids.insert(entry.first);
+        }
+    }
+
+    json::array radios = json::array();
+    for (uint32_t rid : rids) {
+        P25OTARService::RadioIPInfo info;
+        m_network->m_p25OTARService->getRadioIPInfo(rid, info);
+
+        json::object radioObj = json::object();
+        radioIPInfoToJson(radioObj, rid, info);
+        radios.push_back(json::value(radioObj));
+    }
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    const uint32_t radioCount = static_cast<uint32_t>(radios.size());
+    response["count"].set<uint32_t>(radioCount);
+    response["radios"].set<json::array>(radios);
+    reply.payload(response);
+}
+
+/* REST API endpoint; retrieves the latest remote KMM command status for a subscriber. */
+
+void RESTAPI::restAPI_GetP25KmfCommandStatus(const HTTPPayload& request, HTTPPayload& reply, const RequestMatch& match)
+{
+    if (!validateAuth(request, reply)) {
+        return;
+    }
+
+    uint32_t rid = 0U;
+    if (match.size() < 2U || !parsePathRid(match[1U].str(), rid)) {
+        errorPayload(reply, "RID was not a valid integer");
+        return;
+    }
+
+    if (m_network == nullptr || m_network->m_p25OTARService == nullptr) {
+        errorPayload(reply, "KMF services are not enabled");
+        return;
+    }
+
+    P25OTARService::RemoteCommandStatus status;
+    if (!m_network->m_p25OTARService->getRemoteCommandStatus(rid, status) || !status.valid) {
+        errorPayload(reply, "command status was not found", HTTPPayload::NOT_FOUND);
+        return;
+    }
+
+    std::string typeName = status.typeName;
+    if (typeName.empty()) {
+        typeName = "unknown";
+    }
+
+    json::array activeKeysetIds = json::array();
+    for (uint8_t keysetId : status.activeKeysetIds) {
+        activeKeysetIds.push_back(json::value((double)keysetId));
+    }
+
+    json::array inactiveKeysetIds = json::array();
+    for (uint8_t keysetId : status.inactiveKeysetIds) {
+        inactiveKeysetIds.push_back(json::value((double)keysetId));
+    }
+
+    json::array activeKeys = json::array();
+    for (const P25OTARService::RemoteInventoryEntry& entry : status.activeKeys) {
+        json::object keyObj = json::object();
+        keyObj["keysetId"].set<uint8_t>(entry.keysetId);
+        keyObj["sln"].set<uint16_t>(entry.sln);
+        keyObj["algId"].set<uint8_t>(entry.algId);
+        keyObj["kid"].set<uint16_t>(entry.kid);
+        activeKeys.push_back(json::value(keyObj));
+    }
+
+    json::array keyIds = json::array();
+    for (uint16_t kid : status.keyIds) {
+        keyIds.push_back(json::value((double)kid));
+    }
+
+    json::array modifyStatuses = json::array();
+    for (const P25OTARService::RemoteKeyStatus& keyStatus : status.modifyStatuses) {
+        json::object statusObj = json::object();
+        statusObj["algId"].set<uint8_t>(keyStatus.algId);
+        statusObj["kid"].set<uint16_t>(keyStatus.kid);
+        statusObj["status"].set<uint8_t>(keyStatus.status);
+        modifyStatuses.push_back(json::value(statusObj));
+    }
+
+    json::object response = json::object();
+    setResponseDefaultStatus(response);
+    response["rid"].set<uint32_t>(rid);
+    const bool statusValid = true;
+    response["valid"].set<bool>(statusValid);
+    response["type"].set<std::string>(typeName);
+    response["typeName"].set<std::string>(typeName);
+    response["command"].set<std::string>(typeName);
+    response["state"].set<std::string>(status.state);
+    response["error"].set<std::string>(status.error);
+    response["inventoryType"].set<uint32_t>(status.inventoryType);
+    response["activeKeysetIds"].set<json::array>(activeKeysetIds);
+    response["inactiveKeysetIds"].set<json::array>(inactiveKeysetIds);
+    response["activeKeys"].set<json::array>(activeKeys);
+    response["keyIds"].set<json::array>(keyIds);
+    response["zeroizeOk"].set<bool>(status.zeroizeOk);
+    response["modifyKeysetId"].set<uint8_t>(status.modifyKeysetId);
+    response["modifySln"].set<uint16_t>(status.modifySln);
+    response["modifyKid"].set<uint16_t>(status.modifyKid);
+    response["modifyErase"].set<bool>(status.modifyErase);
+    response["modifyStatuses"].set<json::array>(modifyStatuses);
+    response["updatedAt"].set<uint64_t>(status.updatedAt);
     reply.payload(response);
 }

@@ -34,7 +34,9 @@ class FNETestHooks;
 #include <condition_variable>
 #include <array>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace network
 {
@@ -66,6 +68,77 @@ namespace network
         friend class ::FNETestHooks;
 #endif
     public:
+        /**
+         * @brief Type of KMF-initiated remote command.
+         * @ingroup fne_network
+         */
+        enum class RemoteCommandType : uint8_t {
+            INVENTORY = 0U,         //!< Inventory query (keyset and key IDs).
+            ZEROIZE = 1U,           //!< Zeroize command.
+            MODIFY_KEY = 2U         //!< Modify key or erase key command.
+        };
+
+        /**
+         * @brief Represents one key entry returned by a remote inventory response.
+         * @ingroup fne_network
+         */
+        struct RemoteInventoryEntry {
+            uint8_t keysetId = 0U;  //!< Keyset ID.
+            uint16_t sln = 0U;      //!< Slot Logical Number (SLN).
+            uint8_t algId = 0U;     //!< Algorithm ID.
+            uint16_t kid = 0U;      //!< Key ID.
+        };
+
+        /**
+         * @brief Represents one key status returned by a remote modify key acknowledgment.
+         * @ingroup fne_network
+         */
+        struct RemoteKeyStatus {
+            uint8_t algId = 0U;     //!< Algorithm ID.
+            uint16_t kid = 0U;      //!< Key ID.
+            uint8_t status = 0U;    //!< KMM status byte.
+        };
+
+        /**
+         * @brief Radio SNDCP / static IP information for Web UI and REST.
+         * @ingroup fne_network
+         */
+        struct RadioIPInfo {
+            std::string ip;                 //!< IPv4 address as a dotted quad.
+            std::string ipSource;           //!< "SNDCP", "RID" or "NONE".
+            bool authorized = false;        //!< Flag indicating the IP source is authorized.
+            uint8_t accessMode = 0U;        //!< Data access mode value (SNDCP binding only).
+            std::string accessModeName;     //!< "conventional", "trunked" or "unknown".
+            uint8_t nsapi = 0U;             //!< NSAPI (SNDCP binding only).
+            bool hasNSAPI = false;          //!< Flag indicating the NSAPI is valid.
+            std::string origin;             //!< Binding origin name or "rid-acl"/"none".
+            uint64_t lastSeen = 0U;         //!< Last seen timestamp in Unix milliseconds, or zero.
+        };
+
+        /**
+         * @brief Result snapshot of the most recent KMF-initiated remote command for a RID.
+         * @ingroup fne_network
+         */
+        struct RemoteCommandStatus {
+            bool valid = false;                             //!< Flag indicating a command has been recorded.
+            RemoteCommandType type = RemoteCommandType::INVENTORY; //!< Command type.
+            std::string typeName;                           //!< "inventory", "zeroize" or "modify-key".
+            std::string state;                              //!< "pending", "succeeded" or "failed".
+            std::string error;                              //!< Failure reason; empty on success or while pending.
+            uint32_t inventoryType = 0U;                    //!< Raw inventoryType of the last inventory response.
+            std::vector<uint8_t> activeKeysetIds;           //!< Active keyset IDs returned by the radio.
+            std::vector<uint8_t> inactiveKeysetIds;         //!< Inactive keyset IDs returned by the radio.
+            std::vector<RemoteInventoryEntry> activeKeys;   //!< Active keys returned by the radio.
+            std::vector<uint16_t> keyIds;                   //!< Key IDs from key-ID-only inventory responses.
+            bool zeroizeOk = false;                         //!< Flag indicating a zeroize response was received.
+            uint8_t modifyKeysetId = 0U;                    //!< Requested keyset ID for a modify/erase command.
+            uint16_t modifySln = 0U;                        //!< Requested SLN for a modify/erase command.
+            uint16_t modifyKid = 0U;                        //!< Requested key ID for a modify/erase command.
+            bool modifyErase = false;                       //!< Flag indicating the request was an erase.
+            std::vector<RemoteKeyStatus> modifyStatuses;    //!< Key statuses returned by the radio.
+            uint64_t updatedAt = 0U;                        //!< Last update timestamp in Unix milliseconds.
+        };
+
         /**
          * @brief Initializes a new instance of the P25OTARService class.
          * @param network Instance of the TrafficNetwork class.
@@ -140,6 +213,67 @@ namespace network
          *        the active keyset state file.
          */
         void reloadKeysetState();
+
+        /**
+         * @brief Starts a KMF-initiated inventory query for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @returns bool True if the inventory request was accepted, otherwise false.
+         */
+        bool requestInventory(uint32_t rid);
+
+        /**
+         * @brief Starts a KMF-initiated zeroize for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @returns bool True if the zeroize request was accepted, otherwise false.
+         */
+        bool requestZeroize(uint32_t rid);
+
+        /**
+         * @brief Starts a KMF-initiated key erase for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @param keysetId Target keyset ID.
+         * @param sln Target slot logical number.
+         * @param kid Target key ID.
+         * @returns bool True if the erase request was accepted, otherwise false.
+         */
+        bool requestEraseKey(uint32_t rid, uint8_t keysetId, uint16_t sln, uint16_t kid);
+
+        /**
+         * @brief Starts a KMF-initiated modify key for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @param keysetId Target keyset ID.
+         * @param sln Target slot logical number.
+         * @param kid Target key ID.
+         * @param algId Key algorithm ID; must be AES-256.
+         * @param key Key material; must not be null and is never logged.
+         * @param keyLength Key material length in bytes; must be 32 for AES-256.
+         * @returns bool True if the modify key request was accepted, otherwise false.
+         */
+        bool requestModifyKey(uint32_t rid, uint8_t keysetId, uint16_t sln, uint16_t kid, uint8_t algId,
+            const uint8_t* key, uint32_t keyLength);
+
+        /**
+         * @brief Determines whether a remote command is pending for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @returns bool True if a remote command is pending, otherwise false.
+         */
+        bool hasPendingRemoteCommand(uint32_t rid) const;
+
+        /**
+         * @brief Retrieves radio SNDCP / static IP information for Web UI and REST.
+         * @param rid Subscriber radio ID.
+         * @param[out] info Radio IP information.
+         * @returns bool True if an IP address is known, otherwise false.
+         */
+        bool getRadioIPInfo(uint32_t rid, RadioIPInfo& info);
+
+        /**
+         * @brief Retrieves the result snapshot of the most recent remote command for a subscriber.
+         * @param rid Subscriber radio ID.
+         * @param[out] status Remote command status snapshot.
+         * @returns bool True if a remote command result exists, otherwise false.
+         */
+        bool getRemoteCommandStatus(uint32_t rid, RemoteCommandStatus& status) const;
 
     private:
         /**
@@ -240,6 +374,171 @@ namespace network
             bool waitingForDli = false;     //!< True once a page has reached a data channel and a HELLO is awaited.
         };
 
+        /**
+         * @brief State machine state of a KMF-initiated remote command.
+         */
+        enum class RemoteCommandState : uint8_t {
+            WAIT_CHANNEL,           //!< Waiting for the subscriber to be paged onto a data channel.
+            WAIT_DLI_HELLO,         //!< Data channel reached; HELLO probe may be sent and awaited.
+            WAIT_WARM_START_ACK,    //!< Warm-Start sent; awaiting REKEY_ACK with the temporary TEK.
+            COMMAND_SENT,           //!< Command transmitted; awaiting the subscriber response.
+            INVENTORY_ACTIVE_KEYS,  //!< Active keyset inventory collected; awaiting ListActiveKeys pages.
+            COMPLETE,               //!< Command completed (successfully or with error).
+            FAILED                  //!< Command failed.
+        };
+
+        /**
+         * @brief Represents a KMF-initiated non-rekey remote command (inventory/zeroize/modify key).
+         * @ingroup fne_network
+         */
+        struct RemoteCommand {
+            uint32_t rsi = 0U;                              //!< Subscriber RSI.
+            RemoteCommandType type = RemoteCommandType::INVENTORY; //!< Command type.
+            RemoteCommandState state = RemoteCommandState::WAIT_CHANNEL; //!< Current state.
+            uint16_t lastMessageNumber = 0U;                //!< Message number of the last command sent to the radio.
+            bool warmStartUsed = false;                     //!< True when a Warm-Start temporary TEK context was established for this command.
+            uint16_t warmStartKId = 0U;                     //!< Temporary KID established by the Warm-Start.
+            uint64_t deadline = 0U;                         //!< Overall deadline.
+            uint64_t nextPageAt = 0U;                       //!< Timestamp of the next data page.
+            uint64_t dliDeadline = 0U;                      //!< Deadline for the subscriber to originate a DLI HELLO.
+            uint64_t nextDliAttemptAt = 0U;                 //!< Timestamp of the next DLI HELLO probe.
+            uint64_t responseDeadline = 0U;                 //!< Deadline for the pending response.
+            uint8_t attempts = 0U;                          //!< Data pages sent.
+            uint8_t dliPages = 0U;                          //!< Data pages sent while awaiting the DLI exchange.
+            uint8_t dliAttempts = 0U;                       //!< DLI commands sent.
+            uint8_t inventoryStage = 0U;                    //!< 0 = active keysets, 1 = inactive keysets, 2 = active keys, 3 = done.
+            uint8_t inventoryExpected = 0U;                 //!< Wire inventoryType expected from the radio (0x02/0x03/0xFD).
+            uint8_t inventoryRounds = 0U;                   //!< ListActiveKeys pages issued.
+            uint32_t inventoryMarker = 0U;                  //!< Last inventory marker returned by the radio.
+            uint8_t modifyKeysetId = 1U;                    //!< Keyset ID used by a modify/erase command.
+            uint16_t modifySln = 0U;                        //!< SLN used by a modify/erase command.
+            uint16_t modifyKid = 0U;                        //!< KID used by a modify/erase command.
+            uint8_t modifyAlgId = 0U;                       //!< Algorithm ID used by a modify/erase command.
+            bool modifyErase = false;                       //!< True when the command is a key erase.
+            std::array<uint8_t, P25DEF::MAX_ENC_KEY_LENGTH_BYTES> keyMaterial{}; //!< Key material; zeroized on completion.
+            uint32_t keyLength = 0U;                        //!< Key material length in bytes.
+            uint32_t inventoryType = 0U;                    //!< Raw inventoryType of the last inventory response.
+            std::vector<uint8_t> activeKeysetIds;           //!< Active keyset IDs collected.
+            std::vector<uint8_t> inactiveKeysetIds;         //!< Inactive keyset IDs collected.
+            std::vector<RemoteInventoryEntry> activeKeys;   //!< Active keys collected.
+            std::vector<uint16_t> keyIds;                   //!< Key IDs from key-ID-only responses.
+            std::vector<RemoteKeyStatus> modifyStatuses;    //!< Modify key statuses returned by the radio.
+            bool zeroizeOk = false;                         //!< True when a zeroize response was received.
+            std::string error;                              //!< Failure reason; empty on success.
+            uint64_t updatedAt = 0U;                        //!< Last update timestamp in Unix milliseconds.
+        };
+
+        /**
+         * @brief Resolves the permanent authorized TEK used to authenticate a KMF-originated command.
+         * @param[in] kmmRSI Destination RSI.
+         * @param[in] auth Authentication context from the inbound HELLO.
+         * @param[out] macTekItem Resolved TEK item.
+         * @returns bool True when an authorized AES-256 TEK is available, otherwise false.
+         */
+        bool selectRemoteCommandTEK(uint32_t kmmRSI, const KMMAuthContext& auth, EKCKeyItem& macTekItem);
+
+        /**
+         * @brief Builds an authenticated KMF-originated Inventory, Zeroize or Modify-Key command.
+         * @param[in] kmmRSI Destination RSI.
+         * @param[in] cmd Remote command definition (inventory type / key material / erase flag).
+         * @param[in] auth Authentication context from the inbound HELLO.
+         * @param[in] macTekItem Authorized TEK used for MAC and outer encryption.
+         * @param[out] payloadSize Size of the returned KMM payload.
+         * @param[out] macKId Key ID of the TEK used for MAC and outer encryption.
+         * @param[out] messageNumber Message number assigned to the command.
+         * @returns UInt8Array Buffer containing the encoded KMM command, or nullptr on failure.
+         */
+        UInt8Array build_KMM_Remote_Command(uint32_t kmmRSI, const RemoteCommand& cmd, const KMMAuthContext& auth,
+            const EKCKeyItem& macTekItem, uint32_t* payloadSize, uint16_t* macKId, uint16_t* messageNumber);
+
+        /**
+         * @brief Advances the active remote command stage and returns the next command to transmit.
+         * @param[in] kmmRSI Destination RSI.
+         * @param[in] auth Authentication context from the inbound HELLO.
+         * @param[out] payloadSize Size of the returned KMM payload.
+         * @returns UInt8Array Buffer containing the encoded KMM command, or nullptr when nothing is sent.
+         */
+        UInt8Array next_Remote_Command(uint32_t kmmRSI, const KMMAuthContext& auth, uint32_t* payloadSize);
+
+        /**
+         * @brief Starts a remote command operation after validating inputs and policy.
+         * @param[in] rid Subscriber radio ID.
+         * @param[in] cmd Remote command definition.
+         * @returns bool True if the command was queued, otherwise false.
+         */
+        bool startRemoteCommand(uint32_t rid, const RemoteCommand& cmd);
+
+        /**
+         * @brief Returns a stable name for a remote command type.
+         * @param[in] type Remote command type.
+         * @returns const char* Command type name.
+         */
+        static const char* remoteCommandTypeName(RemoteCommandType type);
+
+        /**
+         * @brief Returns a stable name for a packet data access mode.
+         * @param[in] mode Data access mode value.
+         * @returns const char* Access mode name.
+         */
+        static const char* accessModeName(uint8_t mode);
+
+        /**
+         * @brief Returns a stable name for a packet data binding origin.
+         * @param[in] origin Data binding origin value.
+         * @returns const char* Binding origin name.
+         */
+        static const char* bindingOriginName(uint8_t origin);
+
+        /**
+         * @brief Completes and removes a pending remote command, recording its status snapshot.
+         * @param[in] rid Subscriber radio ID.
+         * @param[in] success Flag indicating success.
+         * @param[in] resultValue Result value passed to the subscriber operation store.
+         * @param[in] error Failure reason; ignored on success.
+         */
+        void finishRemoteCommand(uint32_t rid, bool success, uint32_t resultValue, const std::string& error);
+
+        /**
+         * @brief Advances KMF-initiated remote commands.
+         * @param now Current monotonic time in milliseconds.
+         */
+        void clockRemoteCommands(uint64_t now);
+
+        /**
+         * @brief Clears stored remote command key material for a RID.
+         * @param[in] rid Subscriber radio ID.
+         */
+        void eraseRemoteCommandKey(uint32_t rid);
+
+        /**
+         * @brief Parses a raw inventory response body and updates the pending command.
+         * @param[in] cmd Pending remote command.
+         * @param[in] body Pointer to the first inventory body octet (inventoryType).
+         * @param bodyLength Number of body octets available.
+         * @returns bool True when the response was parsed, otherwise false.
+         */
+        static bool parseInventoryResponse(RemoteCommand& cmd, const uint8_t* body, uint32_t bodyLength);
+
+        /**
+         * @brief Parses a raw rekey-acknowledgment body for a modify key command.
+         * @param[in] cmd Pending remote command.
+         * @param[in] body Pointer to the first acknowledgment body octet (ackMessageId).
+         * @param bodyLength Number of body octets available.
+         * @returns bool True when the acknowledgment was parsed, otherwise false.
+         */
+        static bool parseModifyKeyAck(RemoteCommand& cmd, const uint8_t* body, uint32_t bodyLength);
+
+        /**
+         * @brief Parses a raw negative-acknowledgment body tolerantly.
+         * @param[in] body Pointer to the first NAK body octet (acknowledged message ID).
+         * @param bodyLength Number of body octets available.
+         * @param[out] ackMessageId Acknowledged message ID.
+         * @param[out] status KMM status byte.
+         * @param[out] messageNumber Acknowledged message number, or zero if absent.
+         * @returns bool True when the NAK was parsed, otherwise false.
+         */
+        static bool parseNegativeAck(const uint8_t* body, uint32_t bodyLength, uint8_t& ackMessageId, uint8_t& status, uint16_t& messageNumber);
+
         network::udp::Socket* m_socket;
         network::RawFrameQueue* m_frameQueue;
 
@@ -267,6 +566,9 @@ namespace network
         mutable std::mutex m_warmStartMutex;
         mutable std::unordered_map<uint32_t, WarmStartTransaction> m_warmStartTransactions;
         std::unordered_map<uint32_t, RemoteRekey> m_remoteRekeys;
+        std::unordered_map<uint32_t, RemoteCommand> m_remoteCommands;
+        std::unordered_map<uint32_t, RemoteCommandStatus> m_remoteCommandStatus;
+        std::unordered_map<uint32_t, uint64_t> m_kmfHelloPending;  //!< RSI -> expiry of an unanswered KMF-originated DLI Hello.
         std::unordered_map<uint32_t, uint8_t> m_activeKeysetId;
         std::unordered_map<uint32_t, uint8_t> m_pendingChangeoverKeyset;
 
@@ -375,6 +677,18 @@ namespace network
         UInt8Array write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRSI, uint8_t flags, uint32_t* payloadSize,
             const KMMAuthContext& auth, std::vector<std::vector<uint8_t>>* additionalResponses = nullptr,
             bool useWarmStartTEK = false);
+
+        /**
+         * @brief Builds an authenticated KMF-originated KMM Hello (AACA-1 KMF Initiated Rekey).
+         * @param llId Logical Link Address used to track the outbound message number.
+         * @param kmmRSI Destination KMM Radio Set Identifier.
+         * @param[out] payloadSize Size of the returned KMM payload.
+         * @param flag Hello flag.
+         * @param[out] macKId Key ID of the authorized AES TEK used for MAC and outer encryption.
+         * @returns UInt8Array Buffer containing the encoded KMM Hello frame.
+         */
+        UInt8Array write_KMM_Hello_Command(uint32_t llId, uint32_t kmmRSI, uint32_t* payloadSize,
+            uint8_t flag, uint16_t* macKId);
 
         /**
          * @brief Builds and records an RK3 Warm-Start transaction.

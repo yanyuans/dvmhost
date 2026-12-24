@@ -37,13 +37,8 @@ bool Network::PacketHandler::master(Network* network, uint32_t peerId, uint32_t 
                     Utils::dump(1U, "Network::clock(), Network Rx, WL RID", buffer, length);
 
                 if (network->m_ridLookup != nullptr) {
-                    // update RID lists; high bit marks an authoritative snapshot (first chunk)
-                    uint32_t rawLen = GET_UINT32(buffer, 6U);
-                    const bool snapshot = (rawLen & 0x80000000U) != 0U;
-                    uint32_t len = rawLen & 0x7FFFFFFFU;
-                    if (snapshot) {
-                        network->m_ridLookup->clear();
-                    }
+                    // update RID lists
+                    uint32_t len = GET_UINT32(buffer, 6U);
                     uint32_t offs = 11U;
                     for (uint32_t i = 0; i < len; i++) {
                         uint32_t id = GET_UINT24(buffer, offs);
@@ -51,10 +46,10 @@ bool Network::PacketHandler::master(Network* network, uint32_t peerId, uint32_t 
                         offs += 4U;
                     }
 
-                    LogInfoEx(LOG_NET, "Network Announced %u whitelisted RIDs%s", len, snapshot ? " (snapshot)" : "");
+                    LogInfoEx(LOG_NET, "Network Announced %u whitelisted RIDs", len);
 
-                    // save to file if enabled and we got RIDs or a snapshot (including clear)
-                    if (network->m_saveLookup && (len > 0U || snapshot)) {
+                    // save to file if enabled and we got RIDs
+                    if (network->m_saveLookup && len > 0) {
                         network->m_ridLookup->commit();
                     }
                 }

@@ -86,3 +86,21 @@ void P25PacketScheduler::clear()
     m_packets.clear();
     m_byteCount = 0U;
 }
+
+/* Removes queued packets for the specified logical link ID. */
+
+uint32_t P25PacketScheduler::erase(uint32_t llId)
+{
+    uint32_t removed = 0U;
+    for (auto it = m_packets.begin(); it != m_packets.end();) {
+        if (it->llId == llId) {
+            uint32_t packetBytes = uint32_t(it->userData.size());
+            m_byteCount = packetBytes <= m_byteCount ? m_byteCount - packetBytes : 0U;
+            it = m_packets.erase(it);
+            removed++;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}

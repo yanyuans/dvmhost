@@ -564,6 +564,49 @@ namespace fne_restapi
          * @param[in] match HTTP request matcher.
          */
         void restAPI_GetP25RIDStatus(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+
+        /**
+         * @brief REST API endpoint; implements remote KMM inventory request.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_PutP25KmfInventory(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; implements remote KMM zeroize request.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_PutP25KmfZeroize(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; implements remote KMM modify/erase key request.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_PutP25KmfModifyKey(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; retrieves the SNDCP/RID IP information for a subscriber.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_GetP25KmfRadioIP(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; retrieves the SNDCP/RID IP information for all known subscribers.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_GetP25KmfRadioIPs(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
+        /**
+         * @brief REST API endpoint; retrieves the latest remote KMM command status for a subscriber.
+         * @param request HTTP request payload.
+         * @param reply HTTP reply payload.
+         * @param match Request match.
+         */
+        void restAPI_GetP25KmfCommandStatus(const HTTPPayload& request, HTTPPayload& reply, const restapi::RequestMatch& match);
     };
 } // namespace fne_restapi
 

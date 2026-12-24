@@ -80,21 +80,60 @@ using namespace p25::kmm;
 #define REMOTE_REKEY_PAGE_INTERVAL_MS 4000U
 #define REMOTE_REKEY_MAX_PAGES 18U
 // how long to wait for the subscriber to originate a DLI HELLO after the page
-#define REMOTE_REKEY_DLI_WAIT_MS 600000U
-// KMF-initiated DLI commands are sent to the subscriber's DLI (IP) server port;
-// 49644 is the Motorola DLI/IP default (the KFDtool DLI-IP default as well)
-#define REMOTE_REKEY_DLI_PORT 49644U
-// retry interval and cap for KMF-originated DLI Warm-Start commands
-#define REMOTE_REKEY_DLI_ATTEMPT_INTERVAL_MS 90000U
-#define REMOTE_REKEY_DLI_MAX_ATTEMPTS 6U
+#define REMOTE_REKEY_DLI_WAIT_MS 90000U
+// KMF-initiated DLI commands are sent to the subscriber's OTAR receive port
+// (CPS "Subscriber OTAR Port", factory default 64414); the APX does not
+// outer-decrypt KMMs delivered to the KFDtool DLI port 49644
+#define REMOTE_REKEY_DLI_PORT 64414U
+// retry interval and cap for KMF-originated DLI exchanges
+#define REMOTE_REKEY_DLI_ATTEMPT_INTERVAL_MS 15000U
+#define REMOTE_REKEY_DLI_MAX_ATTEMPTS 8U
+// how long a KMF-originated DLI Hello waits for the subscriber's Hello response
+#define REMOTE_REKEY_DLI_HELLO_WAIT_MS 120000U
 // while waiting, nudge a subscriber that has fallen off the data channel no more
 // often than this (and at most REMOTE_REKEY_DLI_MAX_PAGES additional times)
-#define REMOTE_REKEY_DLI_PAGE_INTERVAL_MS 60000U
+#define REMOTE_REKEY_DLI_PAGE_INTERVAL_MS 15000U
 #define REMOTE_REKEY_DLI_MAX_PAGES 10U
+
+// KMF-initiated remote commands (Inventory/Zeroize/Modify-Key) use the same
+// subscriber paging and DLI Hello probes as a KMF-initiated rekey
+#define REMOTE_CMD_TIMEOUT_MS REMOTE_REKEY_TIMEOUT_MS
+#define REMOTE_CMD_PAGE_INTERVAL_MS REMOTE_REKEY_PAGE_INTERVAL_MS
+#define REMOTE_CMD_MAX_PAGES REMOTE_REKEY_MAX_PAGES
+#define REMOTE_CMD_DLI_WAIT_MS 60000U
+#define REMOTE_CMD_DLI_ATTEMPT_INTERVAL_MS REMOTE_REKEY_DLI_ATTEMPT_INTERVAL_MS
+#define REMOTE_CMD_DLI_MAX_ATTEMPTS REMOTE_REKEY_DLI_MAX_ATTEMPTS
+#define REMOTE_CMD_DLI_HELLO_WAIT_MS REMOTE_REKEY_DLI_HELLO_WAIT_MS
+#define REMOTE_CMD_DLI_PAGE_INTERVAL_MS 10000U
+#define REMOTE_CMD_DLI_MAX_PAGES REMOTE_REKEY_DLI_MAX_PAGES
+// how long a transmitted remote command waits for the subscriber response
+#define REMOTE_CMD_RESPONSE_TIMEOUT_MS 30000U
+// maximum ListActiveKeys inventory pages requested in one inventory operation
+#define REMOTE_CMD_MAX_INVENTORY_ROUNDS 16U
+
+// KFDtool/APX wire Inventory Type values; these differ from the legacy DVM
+// KMM_InventoryType enum values and are used only for KMF-originated commands
+static const uint8_t KFD_INV_LIST_ACTIVE_KSET_IDS = 0x02U;
+static const uint8_t KFD_INV_LIST_INACTIVE_KSET_IDS = 0x03U;
+static const uint8_t KFD_INV_LIST_ACTIVE_KEYS = 0xFDU;
+static const uint16_t KFD_INV_MAX_KEYS_REQUESTED = 75U; // DLI, matches KVL4000 behavior
+// KFDtool/KVL3000+ Modify-Key behavior for an explicit key erase
+static const uint8_t KMM_MODIFY_ERASE_ALG_ID = 0x81U;
+static const uint16_t KMM_MODIFY_ERASE_KID = 0xFFFFU;
+static const uint8_t KMM_MODIFY_ERASE_KEY_LENGTH = 8U;
 
 // ---------------------------------------------------------------------------
 //  Global Functions
 // ---------------------------------------------------------------------------
+
+/**
+ * @brief Returns the current time in Unix milliseconds.
+ * @return Current Unix time in milliseconds.
+ */
+static uint64_t unixMillisecondsNow()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 /**
  * @brief Returns the current time in milliseconds since an unspecified starting point (monotonic time).
@@ -232,7 +271,7 @@ static EKCKeyItem makeEKCKey(const p25::kmm::KeyItem& key, uint8_t algId, uint8_
  */
 class KMMOpaqueFrame final : public KMMFrame {
 public:
-    /** 
+    /**
      * @brief Decodes the KMM frame header from the provided data.
      * @param data The raw data containing the KMM frame.
      * @return true if the header was successfully decoded, false otherwise.
@@ -243,6 +282,74 @@ public:
      * @param buffer The buffer to write the encoded KMM frame into.
      */
     void encode(uint8_t*) override { }
+};
+
+/**
+ * @brief Represents a KMM frame with a raw, caller-supplied message body.
+ */
+class KMMRawCommandFrame final : public KMMFrame {
+public:
+    /**
+     * @brief Initializes a new instance of the KMMRawCommandFrame class.
+     */
+    KMMRawCommandFrame() : KMMFrame(), m_body() { }
+    /**
+     * @brief Sets the raw KMM message body.
+     * @param body Buffer containing the message body.
+     * @param length Length of the message body in bytes.
+     */
+    void setBody(const uint8_t* body, uint32_t length)
+    {
+        m_body.clear();
+        if (body != nullptr && length > 0U)
+            m_body.assign(body, body + length);
+    }
+    /**
+     * @brief Zeroizes and clears the raw KMM message body.
+     */
+    void clearBody()
+    {
+        for (size_t i = 0U; i < m_body.size(); i++)
+            m_body[i] = 0U;
+        m_body.clear();
+    }
+    /**
+     * @brief Gets the byte length of this KMMRawCommandFrame.
+     * @return uint32_t Length of KMMRawCommandFrame.
+     */
+    uint32_t length() const override
+    {
+        return KMMFrame::length() + (uint32_t)m_body.size();
+    }
+    /**
+     * @brief Decodes a KMM frame (not supported).
+     * @param data Buffer containing KMM frame data.
+     * @returns bool Always false.
+     */
+    bool decode(const uint8_t*) override { return false; }
+    /**
+     * @brief Encodes the KMM frame into the provided buffer.
+     * @param data Buffer to encode KMM frame data to.
+     */
+    void encode(uint8_t* data) override
+    {
+        assert(data != nullptr);
+        m_messageLength = (uint16_t)length();
+        encodeHeader(data);
+        if (!m_body.empty())
+            ::memcpy(data + 10U + m_bodyOffset, m_body.data(), m_body.size());
+    }
+    /**
+     * @brief Returns a string that represents the current KMM frame.
+     * @returns std::string String representation of the KMM frame.
+     */
+    std::string toString() override
+    {
+        return std::string("KMM, REMOTE_COMMAND (KMF Remote Command)");
+    }
+
+private:
+    std::vector<uint8_t> m_body; //!< Raw KMM message body.
 };
 
 // ---------------------------------------------------------------------------
@@ -280,6 +387,13 @@ P25OTARService::~P25OTARService()
             eraseBytes(entry.second.temporaryTEK.data(), entry.second.temporaryTEK.size());
 
         m_warmStartTransactions.clear();
+
+        for (auto& entry : m_remoteCommands)
+            eraseBytes(entry.second.keyMaterial.data(), entry.second.keyMaterial.size());
+
+        m_remoteCommands.clear();
+        m_remoteCommandStatus.clear();
+        m_kmfHelloPending.clear();
     }
 
     if (m_frameQueue != nullptr)
@@ -482,9 +596,33 @@ bool P25OTARService::requestRekey(uint32_t rid)
     }
 
     const uint64_t now = monotonicMilliseconds();
+
+    // a queued rekey or console command that has not reached the radio yet is a
+    // retry target, not a reason to reject the operator's next click
+    {
+        bool supersedeCommand = false;
+        bool retryQueued = false;
+        {
+            std::lock_guard<std::mutex> probe(m_warmStartMutex);
+            auto pending = m_remoteCommands.find(rid);
+            supersedeCommand = pending != m_remoteCommands.end() &&
+                (pending->second.state == RemoteCommandState::WAIT_CHANNEL ||
+                 pending->second.state == RemoteCommandState::WAIT_DLI_HELLO);
+            retryQueued = m_remoteRekeys.find(rid) != m_remoteRekeys.end() &&
+                m_warmStartTransactions.find(rid) == m_warmStartTransactions.end();
+        }
+        if (supersedeCommand)
+            finishRemoteCommand(rid, false, 0U, "superseded by a remote rekey");
+        if (retryQueued) {
+            std::lock_guard<std::mutex> lock(m_warmStartMutex);
+            m_remoteRekeys.erase(rid);
+        }
+    }
+
     std::lock_guard<std::mutex> lock(m_warmStartMutex);
     if (m_warmStartTransactions.find(rid) != m_warmStartTransactions.end() ||
-        m_remoteRekeys.find(rid) != m_remoteRekeys.end()) {
+        m_remoteRekeys.find(rid) != m_remoteRekeys.end() ||
+        m_remoteCommands.find(rid) != m_remoteCommands.end()) {
         LogInfoEx(LOG_P25, P25_KMM_STR ", remote rekey already in progress, RID = %u", rid);
         return false;
     }
@@ -512,6 +650,934 @@ void P25OTARService::reloadKeysetState()
     LogInfoEx(LOG_P25, P25_KMM_STR ", active keyset cache cleared");
 }
 
+/* Returns a stable name for a remote command type. */
+
+const char* P25OTARService::remoteCommandTypeName(RemoteCommandType type)
+{
+    switch (type) {
+    case RemoteCommandType::INVENTORY:
+        return "inventory";
+    case RemoteCommandType::ZEROIZE:
+        return "zeroize";
+    case RemoteCommandType::MODIFY_KEY:
+        return "modify-key";
+    }
+
+    return "unknown";
+}
+
+/* Returns a stable name for a packet data access mode. */
+
+const char* P25OTARService::accessModeName(uint8_t mode)
+{
+    switch ((p25data::DataAccessMode)mode) {
+    case p25data::DataAccessMode::CONVENTIONAL:
+        return "conventional";
+    case p25data::DataAccessMode::TRUNKED:
+        return "trunked";
+    }
+
+    return "unknown";
+}
+
+/* Returns a stable name for a packet data binding origin. */
+
+const char* P25OTARService::bindingOriginName(uint8_t origin)
+{
+    switch ((p25data::DataBindingOrigin)origin) {
+    case p25data::DataBindingOrigin::PROVISIONED:
+        return "provisioned";
+    case p25data::DataBindingOrigin::CONVENTIONAL_REGISTRATION:
+        return "conventional-registration";
+    case p25data::DataBindingOrigin::SNDCP_STATIC:
+        return "sndcp-static";
+    case p25data::DataBindingOrigin::SNDCP_DYNAMIC:
+        return "sndcp-dynamic";
+    case p25data::DataBindingOrigin::ARP_LEARNED:
+        return "arp-learned";
+    }
+
+    return "unknown";
+}
+
+/* Starts a KMF-initiated inventory query for a subscriber. */
+
+bool P25OTARService::requestInventory(uint32_t rid)
+{
+    RemoteCommand cmd;
+    cmd.rsi = rid;
+    cmd.type = RemoteCommandType::INVENTORY;
+    cmd.inventoryStage = 0U;
+    return startRemoteCommand(rid, cmd);
+}
+
+/* Starts a KMF-initiated zeroize for a subscriber. */
+
+bool P25OTARService::requestZeroize(uint32_t rid)
+{
+    RemoteCommand cmd;
+    cmd.rsi = rid;
+    cmd.type = RemoteCommandType::ZEROIZE;
+    return startRemoteCommand(rid, cmd);
+}
+
+/* Starts a KMF-initiated key erase for a subscriber. */
+
+bool P25OTARService::requestEraseKey(uint32_t rid, uint8_t keysetId, uint16_t sln, uint16_t kid)
+{
+    if (keysetId == 0U) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote erase key rejected; invalid keyset ID");
+        return false;
+    }
+
+    RemoteCommand cmd;
+    cmd.rsi = rid;
+    cmd.type = RemoteCommandType::MODIFY_KEY;
+    cmd.modifyErase = true;
+    cmd.modifyKeysetId = keysetId;
+    cmd.modifySln = sln;
+    cmd.modifyKid = kid;
+    cmd.modifyAlgId = KMM_MODIFY_ERASE_ALG_ID;
+    cmd.keyLength = KMM_MODIFY_ERASE_KEY_LENGTH;
+    for (uint8_t i = 0U; i < KMM_MODIFY_ERASE_KEY_LENGTH; i++)
+        cmd.keyMaterial[i] = 0xFFU;
+
+    const bool result = startRemoteCommand(rid, cmd);
+    eraseBytes(cmd.keyMaterial.data(), cmd.keyMaterial.size());
+    return result;
+}
+
+/* Starts a KMF-initiated modify key for a subscriber. */
+
+bool P25OTARService::requestModifyKey(uint32_t rid, uint8_t keysetId, uint16_t sln, uint16_t kid, uint8_t algId,
+    const uint8_t* key, uint32_t keyLength)
+{
+    if (keysetId == 0U || kid == 0U || key == nullptr || algId != ALGO_AES_256 ||
+        keyLength != P25DEF::MAX_ENC_KEY_LENGTH_BYTES) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote modify key rejected; invalid parameters");
+        return false;
+    }
+
+    RemoteCommand cmd;
+    cmd.rsi = rid;
+    cmd.type = RemoteCommandType::MODIFY_KEY;
+    cmd.modifyErase = false;
+    cmd.modifyKeysetId = keysetId;
+    cmd.modifySln = sln;
+    cmd.modifyKid = kid;
+    cmd.modifyAlgId = algId;
+    cmd.keyLength = keyLength;
+    ::memcpy(cmd.keyMaterial.data(), key, keyLength);
+
+    const bool result = startRemoteCommand(rid, cmd);
+    eraseBytes(cmd.keyMaterial.data(), cmd.keyMaterial.size());
+    return result;
+}
+
+/* Determines whether a remote command is pending for a subscriber. */
+
+bool P25OTARService::hasPendingRemoteCommand(uint32_t rid) const
+{
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    return m_remoteCommands.find(rid) != m_remoteCommands.end();
+}
+
+/* Retrieves radio SNDCP / static IP information for Web UI and REST. */
+
+bool P25OTARService::getRadioIPInfo(uint32_t rid, RadioIPInfo& info)
+{
+    info = RadioIPInfo();
+    info.ipSource = "NONE";
+    info.origin = "none";
+    if (rid == 0U || m_network == nullptr || m_packetData == nullptr)
+        return false;
+
+    const bool subscriberActive = m_network->findPeerUnitReg(rid) != 0U ||
+        m_packetData->m_conventionalDataService.isRegistered(rid);
+    const p25data::IPBinding* binding = m_packetData->m_bindingRegistry.findByLLId(rid);
+    if (subscriberActive && binding != nullptr && binding->authorized && binding->ipAddress != 0U) {
+        info.ip = __IP_FROM_UINT(binding->ipAddress);
+        info.ipSource = "SNDCP";
+        info.authorized = true;
+        info.accessMode = (uint8_t)binding->accessMode;
+        info.accessModeName = accessModeName(info.accessMode);
+        info.nsapi = binding->nsapi;
+        info.hasNSAPI = binding->hasNSAPI;
+        info.origin = bindingOriginName((uint8_t)binding->origin);
+        info.lastSeen = binding->lastSeen;
+        return true;
+    }
+
+    lookups::RadioId ridEntry = m_network->m_ridLookup->find(rid);
+    if (subscriberActive &&
+        !ridEntry.radioDefault() && ridEntry.radioEnabled() && !ridEntry.radioIPAddress().empty()) {
+        info.ip = ridEntry.radioIPAddress();
+        info.ipSource = "RID";
+        info.authorized = false;
+        info.origin = "rid-acl";
+        info.lastSeen = 0U;
+        return true;
+    }
+
+    info.ip.clear();
+    info.ipSource = "NONE";
+    info.origin = "none";
+    return false;
+}
+
+/* Retrieves the result snapshot of the most recent remote command for a subscriber. */
+
+bool P25OTARService::getRemoteCommandStatus(uint32_t rid, RemoteCommandStatus& status) const
+{
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    auto it = m_remoteCommandStatus.find(rid);
+    if (it == m_remoteCommandStatus.end() || !it->second.valid)
+        return false;
+    status = it->second;
+    return true;
+}
+
+/* Starts a remote command operation after validating inputs and policy. */
+
+bool P25OTARService::startRemoteCommand(uint32_t rid, const RemoteCommand& cmd)
+{
+    if (m_network == nullptr || m_packetData == nullptr)
+        return false;
+
+    const char* typeName = remoteCommandTypeName(cmd.type);
+    if (rid == 0U) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote %s rejected; invalid RID", typeName);
+        return false;
+    }
+
+    if (!m_network->m_kmfServicesEnabled) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote %s rejected; KMF services are not enabled", typeName);
+        return false;
+    }
+
+    lookups::RadioId ridEntry = m_network->m_ridLookup->find(rid);
+    if (ridEntry.radioDefault()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote %s rejected; RID %u has no key policy entry", typeName, rid);
+        return false;
+    }
+    if (!ridEntry.radioEnabled()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote %s rejected; RID %u disabled", typeName, rid);
+        return false;
+    }
+    if (!ridEntry.canRekey()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote %s rejected; RID %u not rekeyable", typeName, rid);
+        return false;
+    }
+
+    const uint64_t now = monotonicMilliseconds();
+
+    // a queued command that has not exchanged anything with the radio yet (still
+    // waiting for a data channel or for the DLI Hello reply) must not block the
+    // operator's next request for the whole DLI wait window
+    {
+        bool supersede = false;
+        {
+            std::lock_guard<std::mutex> probe(m_warmStartMutex);
+            auto pending = m_remoteCommands.find(rid);
+            supersede = pending != m_remoteCommands.end() &&
+                (pending->second.state == RemoteCommandState::WAIT_CHANNEL ||
+                 pending->second.state == RemoteCommandState::WAIT_DLI_HELLO);
+        }
+        if (supersede)
+            finishRemoteCommand(rid, false, 0U, "superseded by a new remote command");
+    }
+
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    if (m_warmStartTransactions.find(rid) != m_warmStartTransactions.end() ||
+        m_remoteRekeys.find(rid) != m_remoteRekeys.end() ||
+        m_remoteCommands.find(rid) != m_remoteCommands.end()) {
+        LogInfoEx(LOG_P25, P25_KMM_STR ", remote %s already in progress, RID = %u", typeName, rid);
+        return false;
+    }
+
+    SubscriberOperationStore::Kind kind = SubscriberOperationStore::Kind::KMM_INVENTORY;
+    switch (cmd.type) {
+    case RemoteCommandType::ZEROIZE:
+        kind = SubscriberOperationStore::Kind::KMM_ZEROIZE;
+        break;
+    case RemoteCommandType::MODIFY_KEY:
+        kind = SubscriberOperationStore::Kind::KMM_MODIFY_KEY;
+        break;
+    case RemoteCommandType::INVENTORY:
+    default:
+        kind = SubscriberOperationStore::Kind::KMM_INVENTORY;
+        break;
+    }
+    m_network->subscriberOperations().start(SubscriberOperationStore::Protocol::P25, kind, rid, 0U);
+
+    RemoteCommand entry = cmd;
+    entry.rsi = rid;
+    entry.state = RemoteCommandState::WAIT_CHANNEL;
+    entry.deadline = now + REMOTE_CMD_TIMEOUT_MS;
+    entry.nextPageAt = now;
+    entry.nextDliAttemptAt = 0U;
+    entry.dliDeadline = 0U;
+    entry.responseDeadline = 0U;
+    entry.attempts = 0U;
+    entry.dliPages = 0U;
+    entry.dliAttempts = 0U;
+    entry.inventoryType = 0U;
+    entry.inventoryStage = 0U;
+    entry.inventoryRounds = 0U;
+    entry.inventoryMarker = 0U;
+    entry.warmStartUsed = false;
+    entry.warmStartKId = 0U;
+    entry.activeKeysetIds.clear();
+    entry.inactiveKeysetIds.clear();
+    entry.activeKeys.clear();
+    entry.keyIds.clear();
+    entry.modifyStatuses.clear();
+    entry.zeroizeOk = false;
+    entry.error.clear();
+    entry.updatedAt = unixMillisecondsNow();
+    m_remoteCommands[rid] = entry;
+    eraseBytes(entry.keyMaterial.data(), entry.keyMaterial.size());
+
+    RemoteCommandStatus status;
+    status.valid = true;
+    status.type = cmd.type;
+    status.typeName = typeName;
+    status.state = "pending";
+    status.updatedAt = entry.updatedAt;
+    if (cmd.type == RemoteCommandType::MODIFY_KEY) {
+        status.modifyKeysetId = cmd.modifyKeysetId;
+        status.modifySln = cmd.modifySln;
+        status.modifyKid = cmd.modifyKid;
+        status.modifyErase = cmd.modifyErase;
+    }
+    m_remoteCommandStatus[rid] = status;
+
+    LogInfoEx(LOG_P25, P25_KMM_STR ", remote %s requested by KMF, RID = %u", typeName, rid);
+    return true;
+}
+
+/* Completes and removes a pending remote command, recording its status snapshot. */
+
+void P25OTARService::finishRemoteCommand(uint32_t rid, bool success, uint32_t resultValue, const std::string& error)
+{
+    RemoteCommandStatus status;
+    SubscriberOperationStore::Kind kind = SubscriberOperationStore::Kind::KMM_INVENTORY;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto it = m_remoteCommands.find(rid);
+        if (it == m_remoteCommands.end())
+            return;
+
+        RemoteCommand& cmd = it->second;
+        found = true;
+
+        switch (cmd.type) {
+        case RemoteCommandType::ZEROIZE:
+            kind = SubscriberOperationStore::Kind::KMM_ZEROIZE;
+            break;
+        case RemoteCommandType::MODIFY_KEY:
+            kind = SubscriberOperationStore::Kind::KMM_MODIFY_KEY;
+            break;
+        case RemoteCommandType::INVENTORY:
+        default:
+            kind = SubscriberOperationStore::Kind::KMM_INVENTORY;
+            break;
+        }
+
+        status.valid = true;
+        status.type = cmd.type;
+        status.typeName = remoteCommandTypeName(cmd.type);
+        status.state = success ? "succeeded" : "failed";
+        status.error = success ? std::string() : (error.empty() ? std::string("remote command failed") : error);
+        status.inventoryType = cmd.inventoryType;
+        status.activeKeysetIds = cmd.activeKeysetIds;
+        status.inactiveKeysetIds = cmd.inactiveKeysetIds;
+        status.activeKeys = cmd.activeKeys;
+        status.keyIds = cmd.keyIds;
+        status.zeroizeOk = cmd.zeroizeOk;
+        status.modifyKeysetId = cmd.modifyKeysetId;
+        status.modifySln = cmd.modifySln;
+        status.modifyKid = cmd.modifyKid;
+        status.modifyErase = cmd.modifyErase;
+        status.modifyStatuses = cmd.modifyStatuses;
+        status.updatedAt = unixMillisecondsNow();
+        m_remoteCommandStatus[rid] = status;
+
+        // release the Warm-Start temporary TEK security context established for
+        // this remote command
+        if (cmd.warmStartUsed) {
+            auto warm = m_warmStartTransactions.find(rid);
+            if (warm != m_warmStartTransactions.end()) {
+                eraseBytes(warm->second.temporaryTEK.data(), warm->second.temporaryTEK.size());
+                m_warmStartTransactions.erase(warm);
+            }
+        }
+
+        eraseBytes(cmd.keyMaterial.data(), cmd.keyMaterial.size());
+        m_remoteCommands.erase(it);
+        m_kmfHelloPending.erase(rid);
+    }
+
+    if (!found)
+        return;
+
+    if (success) {
+        LogInfoEx(LOG_P25, P25_KMM_STR ", remote %s succeeded, RID = %u", status.typeName.c_str(), rid);
+    } else {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote %s failed, RID = %u, reason = %s", status.typeName.c_str(), rid, status.error.c_str());
+    }
+
+    if (m_network != nullptr)
+        m_network->subscriberOperations().complete(SubscriberOperationStore::Protocol::P25, kind, rid, 0U, resultValue, success);
+}
+
+/* Clears stored remote command key material for a RID. */
+
+void P25OTARService::eraseRemoteCommandKey(uint32_t rid)
+{
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    auto it = m_remoteCommands.find(rid);
+    if (it != m_remoteCommands.end())
+        eraseBytes(it->second.keyMaterial.data(), it->second.keyMaterial.size());
+}
+
+/* Advances KMF-initiated remote commands waiting for a data channel or a DLI HELLO. */
+
+void P25OTARService::clockRemoteCommands(uint64_t now)
+{
+    if (m_packetData == nullptr)
+        return;
+
+    std::vector<uint32_t> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        pending.reserve(m_remoteCommands.size());
+        for (const auto& entry : m_remoteCommands)
+            pending.push_back(entry.first);
+    }
+
+    std::vector<uint32_t> page;
+    std::vector<uint32_t> startDli;
+    std::vector<uint32_t> failedNoChannel;
+    std::vector<uint32_t> failedNoDli;
+    std::vector<uint32_t> failedTimeout;
+
+    for (uint32_t rid : pending) {
+        const bool ready = m_packetData->subscriberReadyForDownlink(rid);
+
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto it = m_remoteCommands.find(rid);
+        if (it == m_remoteCommands.end())
+            continue;
+        RemoteCommand& cmd = it->second;
+
+        if (cmd.state == RemoteCommandState::COMMAND_SENT ||
+            cmd.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS) {
+            if (now >= cmd.responseDeadline)
+                failedTimeout.push_back(rid);
+            continue;
+        }
+
+        if (cmd.state == RemoteCommandState::WAIT_WARM_START_ACK) {
+            const bool warmStartActive = m_warmStartTransactions.find(rid) != m_warmStartTransactions.end();
+            if (now >= cmd.responseDeadline || !warmStartActive)
+                failedTimeout.push_back(rid);
+            continue;
+        }
+
+        if (cmd.state == RemoteCommandState::WAIT_DLI_HELLO) {
+            if (now >= cmd.dliDeadline) {
+                failedNoDli.push_back(rid);
+                continue;
+            }
+
+            if (ready) {
+                cmd.nextPageAt = now + REMOTE_CMD_DLI_PAGE_INTERVAL_MS;
+                if (now >= cmd.nextDliAttemptAt && cmd.dliAttempts < REMOTE_CMD_DLI_MAX_ATTEMPTS) {
+                    cmd.dliAttempts++;
+                    cmd.nextDliAttemptAt = now + REMOTE_CMD_DLI_ATTEMPT_INTERVAL_MS;
+                    startDli.push_back(rid);
+                }
+                continue;
+            }
+
+            if (now >= cmd.nextPageAt && cmd.dliPages < REMOTE_CMD_DLI_MAX_PAGES) {
+                cmd.dliPages++;
+                cmd.nextPageAt = now + REMOTE_CMD_DLI_PAGE_INTERVAL_MS;
+                cmd.nextDliAttemptAt = 0U;
+                page.push_back(rid);
+            }
+            continue;
+        }
+
+        // WAIT_CHANNEL
+        if (ready) {
+            cmd.state = RemoteCommandState::WAIT_DLI_HELLO;
+            cmd.dliDeadline = now + REMOTE_CMD_DLI_WAIT_MS;
+            cmd.nextPageAt = now + REMOTE_CMD_DLI_PAGE_INTERVAL_MS;
+            cmd.nextDliAttemptAt = now;
+            LogInfoEx(LOG_P25, P25_KMM_STR ", RID %u reached a data channel; originating DLI remote %s", rid, remoteCommandTypeName(cmd.type));
+            continue;
+        }
+
+        if (now >= cmd.deadline || cmd.attempts >= REMOTE_CMD_MAX_PAGES) {
+            failedNoChannel.push_back(rid);
+            continue;
+        }
+
+        if (now >= cmd.nextPageAt) {
+            cmd.attempts++;
+            cmd.nextPageAt = now + REMOTE_CMD_PAGE_INTERVAL_MS;
+            page.push_back(rid);
+        }
+    }
+
+    for (uint32_t rid : page) {
+        if (!m_packetData->pageSubscriber(rid))
+            LogWarning(LOG_P25, P25_KMM_STR ", unable to page RID %u for remote command", rid);
+    }
+
+    for (uint32_t rid : startDli) {
+        uint32_t payloadSize = 0U;
+        uint16_t helloKId = 0U;
+        UInt8Array hello = write_KMM_Hello_Command(rid, rid, &payloadSize, KMM_HelloFlag::IDENT_ONLY, &helloKId);
+        if (hello == nullptr) {
+            LogError(LOG_P25, P25_KMM_STR ", unable to build DLI Hello for remote command, RID = %u", rid);
+            continue;
+        }
+
+        const uint32_t ipAddr = m_packetData->getIPAddress(rid);
+        if (ipAddr == 0U) {
+            LogWarning(LOG_P25, P25_KMM_STR ", no SNDCP address for DLI Hello, RID = %u", rid);
+            continue;
+        }
+
+        // APX OTAR Rx security requires encrypted and authenticated KMMs
+        uint8_t helloMI[MI_LENGTH_BYTES];
+        ::memset(helloMI, 0x00U, MI_LENGTH_BYTES);
+        UInt8Array encryptedHello = cryptKMM(ALGO_AES_256, helloKId, helloMI, hello.get(), payloadSize, true);
+        if (encryptedHello == nullptr) {
+            LogError(LOG_P25, P25_KMM_STR ", unable to outer encrypt DLI Hello for remote command, RID = %u, kId = $%04X", rid, helloKId);
+            continue;
+        }
+
+        // AACA-D 12.3 version-0 DLI preamble: Format(1), MFID(1), ALGID(1),
+        // KID(2), MI(9); the Hello is outer-encrypted with the subscriber's AES TEK
+        std::vector<uint8_t> datagram(14U + payloadSize, 0U);
+        datagram[0U] = 0U;
+        datagram[1U] = MFG_STANDARD;
+        datagram[2U] = ALGO_AES_256;
+        SET_UINT16(helloKId, datagram.data(), 3U);
+        ::memcpy(datagram.data() + 5U, helloMI, MI_LENGTH_BYTES);
+        ::memcpy(datagram.data() + 14U, encryptedHello.get(), payloadSize);
+
+        sockaddr_in dliAddress;
+        ::memset(&dliAddress, 0x00U, sizeof(dliAddress));
+        dliAddress.sin_family = AF_INET;
+        dliAddress.sin_port = htons(REMOTE_REKEY_DLI_PORT);
+        dliAddress.sin_addr.s_addr = htonl(ipAddr);
+
+        sockaddr_storage address;
+        ::memset(&address, 0x00U, sizeof(address));
+        ::memcpy(&address, &dliAddress, sizeof(dliAddress));
+
+        bool sent = false;
+        if (m_frameQueue != nullptr) {
+            sent = m_frameQueue->write(datagram.data(), (uint32_t)datagram.size(),
+                address, (uint32_t)sizeof(dliAddress));
+        }
+
+        if (sent) {
+            std::lock_guard<std::mutex> lock(m_warmStartMutex);
+            m_kmfHelloPending[rid] = monotonicMilliseconds() + REMOTE_CMD_DLI_HELLO_WAIT_MS;
+        }
+
+        LogInfoEx(LOG_P25, P25_KMM_STR ", DLI Hello %s for remote command, RID = %u, address = %s:%u, algId = $%02X, kId = $%04X",
+            sent ? "sent" : "failed", rid, __IP_FROM_UINT(ipAddr).c_str(), REMOTE_REKEY_DLI_PORT, ALGO_AES_256, helloKId);
+    }
+
+    for (uint32_t rid : failedNoChannel)
+        finishRemoteCommand(rid, false, 0U, "timed out waiting for radio to reach a data channel");
+    for (uint32_t rid : failedNoDli)
+        finishRemoteCommand(rid, false, 0U, "timed out waiting for radio DLI Hello");
+    for (uint32_t rid : failedTimeout)
+        finishRemoteCommand(rid, false, 0U, "timed out waiting for radio response");
+}
+
+/* Resolves the permanent authorized TEK used to authenticate a KMF-originated command. */
+
+bool P25OTARService::selectRemoteCommandTEK(uint32_t kmmRSI, const KMMAuthContext& auth, EKCKeyItem& macTekItem)
+{
+    macTekItem = EKCKeyItem();
+
+    lookups::RadioId ridEntry = m_network->m_ridLookup->find(kmmRSI);
+    if (ridEntry.radioDefault() || !ridEntry.radioEnabled() || !ridEntry.canRekey()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", remote command denied; RID %u has no eligible key policy", kmmRSI);
+        return false;
+    }
+
+    // once a Warm-Start temporary TEK has been established for this remote
+    // command the APX authenticates/decrypts every following KMM with it
+    uint16_t warmStartTemporaryKId = 0U;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto warm = m_warmStartTransactions.find(kmmRSI);
+        if (warm != m_warmStartTransactions.end() && warm->second.kmfInitiated &&
+            (warm->second.state == WarmStartState::WAIT_WARM_ACK || warm->second.state == WarmStartState::WAIT_REKEY_ACK))
+            warmStartTemporaryKId = warm->second.temporaryKId;
+    }
+    if (warmStartTemporaryKId != 0U && auth.authenticated && auth.algorithmId == ALGO_AES_256 &&
+        auth.keyId != 0U && auth.keyId == warmStartTemporaryKId) {
+        macTekItem = resolveWarmStartTEK(auth.keyId, kmmRSI);
+        if (!macTekItem.isInvalid() && macTekItem.algId() == ALGO_AES_256 && macTekItem.kId() != 0U)
+            return true;
+    }
+
+    const std::vector<uint16_t> allowedKIds = ridEntry.allowedKIds();
+    if (auth.authenticated && auth.algorithmId == ALGO_AES_256 && auth.keyId != 0U &&
+        (allowedKIds.empty() || std::find(allowedKIds.begin(), allowedKIds.end(), auth.keyId) != allowedKIds.end())) {
+        macTekItem = resolveTEK(auth.keyId, auth.algorithmId, kmmRSI);
+        if (!macTekItem.isInvalid() && macTekItem.algId() == ALGO_AES_256 && macTekItem.kId() != 0U)
+            return true;
+    }
+
+    for (const EKCKeyItem& candidate : m_network->m_cryptoLookup->keys()) {
+        if (candidate.algId() == ALGO_AES_256 && candidate.kId() != 0U &&
+            (allowedKIds.empty() || std::find(allowedKIds.begin(), allowedKIds.end(),
+                (uint16_t)candidate.kId()) != allowedKIds.end())) {
+            macTekItem = candidate;
+            return true;
+        }
+    }
+
+    for (uint16_t allowedKId : allowedKIds) {
+        macTekItem = resolveTEK(allowedKId, ALGO_AES_256, kmmRSI);
+        if (!macTekItem.isInvalid() && macTekItem.algId() == ALGO_AES_256 && macTekItem.kId() != 0U)
+            return true;
+    }
+
+    LogError(LOG_P25, P25_KMM_STR ", remote command denied; no authorized AES TEK for RSI = %u", kmmRSI);
+    return false;
+}
+
+/* Builds an authenticated KMF-originated Inventory, Zeroize or Modify-Key command. */
+
+UInt8Array P25OTARService::build_KMM_Remote_Command(uint32_t kmmRSI, const RemoteCommand& cmd, const KMMAuthContext& auth,
+    const EKCKeyItem& macTekItem, uint32_t* payloadSize, uint16_t* macKId, uint16_t* messageNumber)
+{
+    if (payloadSize != nullptr)
+        *payloadSize = 0U;
+    if (macKId != nullptr)
+        *macKId = 0U;
+    if (messageNumber != nullptr)
+        *messageNumber = 0U;
+
+    if (cmd.type == RemoteCommandType::MODIFY_KEY &&
+        (cmd.modifyKeysetId == 0U || cmd.keyLength == 0U || cmd.keyLength > P25DEF::MAX_ENC_KEY_LENGTH_BYTES))
+        return nullptr;
+
+    const uint16_t mn = reserveOutboundMessageNumbers(kmmRSI);
+
+    KMMRawCommandFrame outKmm;
+    outKmm.setSrcLLId(m_network->m_kmfRsi);
+    outKmm.setDstLLId(kmmRSI);
+
+    std::vector<uint8_t> body;
+    uint8_t messageId = KMM_MessageType::NULL_CMD;
+    switch (cmd.type) {
+    case RemoteCommandType::INVENTORY:
+        {
+            messageId = KMM_MessageType::INVENTORY_CMD;
+            switch (cmd.inventoryStage) {
+            case 0U:
+                body.push_back(KFD_INV_LIST_ACTIVE_KSET_IDS);
+                break;
+            case 1U:
+                body.push_back(KFD_INV_LIST_INACTIVE_KSET_IDS);
+                break;
+            case 2U:
+            default:
+                // List Active Keys: inventoryType(1), inventoryMarker(3 BE), maxKeysRequested(2 BE)
+                body.push_back(KFD_INV_LIST_ACTIVE_KEYS);
+                body.push_back((uint8_t)((cmd.inventoryMarker >> 16U) & 0xFFU));
+                body.push_back((uint8_t)((cmd.inventoryMarker >> 8U) & 0xFFU));
+                body.push_back((uint8_t)(cmd.inventoryMarker & 0xFFU));
+                body.push_back((uint8_t)((KFD_INV_MAX_KEYS_REQUESTED >> 8U) & 0xFFU));
+                body.push_back((uint8_t)(KFD_INV_MAX_KEYS_REQUESTED & 0xFFU));
+                break;
+            }
+            outKmm.setResponseKind(KMM_ResponseKind::IMMEDIATE);
+        }
+        break;
+
+    case RemoteCommandType::ZEROIZE:
+        messageId = KMM_MessageType::ZEROIZE_CMD;
+        outKmm.setResponseKind(KMM_ResponseKind::IMMEDIATE);
+        break;
+
+    case RemoteCommandType::MODIFY_KEY:
+        {
+            messageId = KMM_MessageType::MODIFY_KEY_CMD;
+            outKmm.setResponseKind(KMM_ResponseKind::IMMEDIATE);
+
+            // TIA-102.AACA Modify-Key body layout (matches KFDtool/KVL3000+ and the
+            // DVM KMMModifyKey decoder -- there is no extended-format octet):
+            // decryption instruction format(1), algId(1), kId(2), keysetId(1),
+            // algId(1), keyLength(1), keyCount(1), then 5+keyLength byte key items
+            const uint8_t algId = cmd.modifyErase ? KMM_MODIFY_ERASE_ALG_ID : cmd.modifyAlgId;
+            const uint16_t wireKid = cmd.modifyErase ? KMM_MODIFY_ERASE_KID : cmd.modifyKid;
+            const uint8_t keyLength = cmd.modifyErase ? KMM_MODIFY_ERASE_KEY_LENGTH : (uint8_t)cmd.keyLength;
+
+            body.push_back(KMM_DECRYPT_INSTRUCT_NONE);          // decryption instruction format
+            body.push_back(ALGO_UNENCRYPT);                     // decryption KEK algorithm ID (no KEK)
+            body.push_back(0x00U);                              // decryption KEK key ID high
+            body.push_back(0x00U);                              // decryption KEK key ID low
+            body.push_back(cmd.modifyKeysetId);                 // keyset ID
+            body.push_back(algId);                              // key algorithm ID
+            body.push_back(keyLength);                          // key length
+            body.push_back(0x01U);                              // key count
+
+            uint8_t keyFormat = (cmd.modifyErase ? KMM_KEY_FORMAT_DELETE : KMM_KEY_FORMAT_TEK) & 0xE0U;
+            body.push_back(keyFormat);                          // key format
+            body.push_back((uint8_t)((cmd.modifySln >> 8U) & 0xFFU)); // SLN high
+            body.push_back((uint8_t)(cmd.modifySln & 0xFFU));   // SLN low
+            body.push_back((uint8_t)((wireKid >> 8U) & 0xFFU)); // key ID high
+            body.push_back((uint8_t)(wireKid & 0xFFU));         // key ID low
+            if (cmd.modifyErase) {
+                for (uint8_t i = 0U; i < keyLength; i++)
+                    body.push_back(0xFFU);
+            } else {
+                for (uint8_t i = 0U; i < keyLength; i++)
+                    body.push_back(cmd.keyMaterial[i]);
+            }
+        }
+        break;
+    }
+
+    outKmm.setMessageId(messageId);
+    outKmm.setHasMessageNumber(true);
+    outKmm.setMessageNumber(mn);
+    outKmm.setMACType(KMM_MAC::ENH_MAC);
+    outKmm.setMACAlgId(macTekItem.algId());
+    outKmm.setMACKId((uint16_t)macTekItem.kId());
+    outKmm.setMACFormat(auth.authenticated ? auth.format : KMM_MAC_FORMAT_CBC);
+    if (outKmm.getMACFormat() != KMM_MAC_FORMAT_CBC && outKmm.getMACFormat() != KMM_MAC_FORMAT_CMAC)
+        outKmm.setMACFormat(KMM_MAC_FORMAT_CBC);
+    outKmm.setBody(body.data(), (uint32_t)body.size());
+
+    const uint32_t length = outKmm.fullLength();
+    UInt8Array encoded = std::make_unique<uint8_t[]>(length);
+    ::memset(encoded.get(), 0x00U, length);
+    outKmm.encode(encoded.get());
+
+    uint8_t macTek[P25DEF::MAX_ENC_KEY_LENGTH_BYTES] = { 0U };
+    macTekItem.getKey(macTek);
+    outKmm.generateMAC(macTek, encoded.get());
+    eraseBytes(macTek, sizeof(macTek));
+    outKmm.clearBody();
+    eraseBytes(body.data(), body.size());
+
+    if (macKId != nullptr)
+        *macKId = (uint16_t)macTekItem.kId();
+    if (messageNumber != nullptr)
+        *messageNumber = mn;
+    if (payloadSize != nullptr)
+        *payloadSize = length;
+
+    LogInfoEx(LOG_P25, P25_KMM_STR ", generated remote command, msgId = $%02X, RID = %u, MN = %u, len = %u, macAlg = $%02X, macKId = $%04X",
+        messageId, kmmRSI, mn, length, macTekItem.algId(), (uint16_t)macTekItem.kId());
+
+    return encoded;
+}
+
+/* Advances the active remote command stage and returns the next command to transmit. */
+
+UInt8Array P25OTARService::next_Remote_Command(uint32_t kmmRSI, const KMMAuthContext& auth, uint32_t* payloadSize)
+{
+    if (payloadSize != nullptr)
+        *payloadSize = 0U;
+
+    RemoteCommand cmd;
+    {
+        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        auto it = m_remoteCommands.find(kmmRSI);
+        if (it == m_remoteCommands.end())
+            return nullptr;
+        cmd = it->second;
+    }
+
+    EKCKeyItem macTekItem;
+    if (!selectRemoteCommandTEK(kmmRSI, auth, macTekItem))
+        return nullptr;
+
+    uint16_t macKId = 0U;
+    uint16_t mn = 0U;
+    UInt8Array encoded = build_KMM_Remote_Command(kmmRSI, cmd, auth, macTekItem, payloadSize, &macKId, &mn);
+    eraseBytes(cmd.keyMaterial.data(), cmd.keyMaterial.size());
+    if (encoded == nullptr || payloadSize == nullptr || *payloadSize == 0U)
+        return nullptr;
+
+    const uint64_t now = monotonicMilliseconds();
+    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+    auto it = m_remoteCommands.find(kmmRSI);
+    if (it == m_remoteCommands.end())
+        return nullptr;
+
+    RemoteCommand& active = it->second;
+    active.lastMessageNumber = mn;
+    if (active.type == RemoteCommandType::INVENTORY) {
+        active.inventoryExpected = (active.inventoryStage == 0U) ? KFD_INV_LIST_ACTIVE_KSET_IDS :
+            ((active.inventoryStage == 1U) ? KFD_INV_LIST_INACTIVE_KSET_IDS : KFD_INV_LIST_ACTIVE_KEYS);
+        if (active.inventoryStage == 2U)
+            active.inventoryRounds++;
+    }
+    active.state = RemoteCommandState::COMMAND_SENT;
+    active.responseDeadline = now + REMOTE_CMD_RESPONSE_TIMEOUT_MS;
+    active.updatedAt = unixMillisecondsNow();
+
+    LogInfoEx(LOG_P25, P25_KMM_STR ", remote %s command sent, RID = %u, MN = %u, macKId = $%04X, state = %u",
+        remoteCommandTypeName(active.type), kmmRSI, mn, macKId, (uint8_t)active.state);
+    return encoded;
+}
+
+/* Parses a raw inventory response body and updates the pending command. */
+
+bool P25OTARService::parseInventoryResponse(RemoteCommand& cmd, const uint8_t* body, uint32_t bodyLength)
+{
+    if (body == nullptr || bodyLength < 1U)
+        return false;
+
+    const uint8_t inventoryType = body[0U];
+    cmd.inventoryType = inventoryType;
+    {
+        std::string hex;
+        char hb[4];
+        for (uint32_t i = 0U; i < bodyLength && i < 64U; i++) {
+            ::snprintf(hb, sizeof(hb), "%02X ", body[i]);
+            hex += hb;
+        }
+        LogInfoEx(LOG_P25, P25_KMM_STR ", remote inventory response body, len = %u, type = $%02X, hex = %s", bodyLength, inventoryType, hex.c_str());
+    }
+
+    // keyset ID list responses (KFDtool 0x02/0x03, DVM enum 0x01/0x02): body is
+    // inventoryType(1), numberOfItems(2 BE), keysetIds(1 each). 0x02 is treated
+    // as active (KFDtool) unless the pending command is awaiting the inactive
+    // keyset response (DVM value 0x02).
+    if (inventoryType == 0x01U || inventoryType == 0x02U || inventoryType == 0x03U) {
+        if (bodyLength < 3U)
+            return false;
+        const uint16_t numberOfItems = GET_UINT16(body, 1U);
+        if (numberOfItems != bodyLength - 3U) {
+            // tolerate a padded body (e.g. extra whitespace/zero octets) as long as
+            // the declared count fits; keep strict when the count does not fit at all
+            if (numberOfItems > bodyLength - 3U)
+                return false;
+        }
+
+        const bool inactive = (inventoryType == 0x03U) ||
+            (inventoryType == 0x02U && cmd.inventoryExpected == KFD_INV_LIST_INACTIVE_KSET_IDS);
+        std::vector<uint8_t>& target = inactive ? cmd.inactiveKeysetIds : cmd.activeKeysetIds;
+        for (uint16_t i = 0U; i < numberOfItems; i++)
+            target.push_back(body[3U + i]);
+        return true;
+    }
+
+    if (inventoryType == 0xFDU) {
+        // inventoryType(1), inventoryMarker(3), numberOfItems(2), N * 6 byte items
+        if (bodyLength < 6U)
+            return false;
+        cmd.inventoryMarker = ((uint32_t)body[1U] << 16U) | ((uint32_t)body[2U] << 8U) | (uint32_t)body[3U];
+        const uint16_t numberOfItems = GET_UINT16(body, 4U);
+        if (numberOfItems > (bodyLength - 6U) / 6U)
+            return false;
+
+        for (uint16_t i = 0U; i < numberOfItems; i++) {
+            const uint8_t* item = body + 6U + ((uint32_t)i * 6U);
+            RemoteInventoryEntry entry;
+            entry.keysetId = item[0U];
+            entry.sln = GET_UINT16(item, 1U);
+            entry.algId = item[3U];
+            entry.kid = GET_UINT16(item, 4U);
+            cmd.activeKeys.push_back(entry);
+        }
+        return true;
+    }
+
+    if (inventoryType == 0x04U || inventoryType == 0x05U) {
+        // DVM key-ID-only layout: inventoryType(1), numberOfItems(2), then items of
+        // keysetId(1), algId(1), numberOfKeyIDs(1), uint16 keyIds[]
+        if (bodyLength < 3U)
+            return false;
+        const uint16_t numberOfItems = GET_UINT16(body, 1U);
+        uint32_t offset = 3U;
+        uint32_t parsed = 0U;
+        for (uint16_t i = 0U; i < numberOfItems; i++) {
+            if (offset + 3U > bodyLength)
+                break;
+            const uint8_t count = body[offset + 2U];
+            if (offset + 3U + ((uint32_t)count * 2U) > bodyLength)
+                break;
+            for (uint8_t k = 0U; k < count; k++) {
+                const uint16_t keyId = GET_UINT16(body, offset + 3U + ((uint32_t)k * 2U));
+                cmd.keyIds.push_back(keyId);
+            }
+            offset += 3U + ((uint32_t)count * 2U);
+            parsed++;
+        }
+        return parsed == numberOfItems;
+    }
+
+    return false;
+}
+
+/* Parses a raw rekey-acknowledgment body for a modify key command. */
+
+bool P25OTARService::parseModifyKeyAck(RemoteCommand& cmd, const uint8_t* body, uint32_t bodyLength)
+{
+    if (body == nullptr || bodyLength < 2U)
+        return false;
+
+    const uint8_t ackMessageId = body[0U];
+    const uint8_t numberOfKeyStatus = body[1U];
+    if (ackMessageId != KMM_MessageType::MODIFY_KEY_CMD)
+        return false;
+    if ((uint32_t)numberOfKeyStatus * 4U + 2U > bodyLength)
+        return false;
+
+    for (uint8_t i = 0U; i < numberOfKeyStatus; i++) {
+        const uint8_t* entry = body + 2U + ((uint32_t)i * 4U);
+        RemoteKeyStatus status;
+        status.algId = entry[0U];
+        status.kid = GET_UINT16(entry, 1U);
+        status.status = entry[3U];
+        cmd.modifyStatuses.push_back(status);
+    }
+
+    return true;
+}
+
+/* Parses a raw negative-acknowledgment body tolerantly. */
+
+bool P25OTARService::parseNegativeAck(const uint8_t* body, uint32_t bodyLength, uint8_t& ackMessageId, uint8_t& status, uint16_t& messageNumber)
+{
+    ackMessageId = 0U;
+    status = KMM_Status::UNKNOWN;
+    messageNumber = 0U;
+    if (body == nullptr || bodyLength < 2U)
+        return false;
+
+    ackMessageId = body[0U];
+    if (bodyLength >= 4U) {
+        messageNumber = GET_UINT16(body, 1U);
+        status = body[3U];
+    } else {
+        status = body[1U];
+    }
+
+    return true;
+}
+
 /* Advances KMF-initiated rekeys that are waiting for a data channel. */
 
 void P25OTARService::clockRemoteRekeys(uint64_t now)
@@ -522,6 +1588,12 @@ void P25OTARService::clockRemoteRekeys(uint64_t now)
     std::vector<uint32_t> pending;
     {
         std::lock_guard<std::mutex> lock(m_warmStartMutex);
+        for (auto it = m_kmfHelloPending.begin(); it != m_kmfHelloPending.end();) {
+            if (now >= it->second)
+                it = m_kmfHelloPending.erase(it);
+            else
+                ++it;
+        }
         pending.reserve(m_remoteRekeys.size());
         for (const auto& entry : m_remoteRekeys)
             pending.push_back(entry.first);
@@ -592,6 +1664,7 @@ void P25OTARService::clockRemoteRekeys(uint64_t now)
                 it->second.dliPages < REMOTE_REKEY_DLI_MAX_PAGES) {
                 it->second.dliPages++;
                 it->second.nextPageAt = now + REMOTE_REKEY_DLI_PAGE_INTERVAL_MS;
+                it->second.nextDliAttemptAt = 0U;
                 page.push_back(rid);
             }
             continue;
@@ -629,27 +1702,37 @@ void P25OTARService::clockRemoteRekeys(uint64_t now)
     // originate the DLI exchange outside the transaction lock
     for (uint32_t rid : startDli) {
         uint32_t payloadSize = 0U;
-        UInt8Array warmStart = write_KMM_WarmStart_Command(rid, rid, &payloadSize, true);
-        if (warmStart == nullptr) {
-            LogError(LOG_P25, P25_KMM_STR ", unable to build DLI Warm-Start, RID = %u", rid);
+        uint16_t helloKId = 0U;
+        UInt8Array hello = write_KMM_Hello_Command(rid, rid, &payloadSize, KMM_HelloFlag::IDENT_ONLY, &helloKId);
+        if (hello == nullptr) {
+            LogError(LOG_P25, P25_KMM_STR ", unable to build DLI Hello, RID = %u", rid);
             continue;
         }
 
         const uint32_t ipAddr = m_packetData->getIPAddress(rid);
         if (ipAddr == 0U) {
-            LogWarning(LOG_P25, P25_KMM_STR ", no SNDCP address for DLI Warm-Start, RID = %u", rid);
-            eraseWarmStart(rid);
+            LogWarning(LOG_P25, P25_KMM_STR ", no SNDCP address for DLI Hello, RID = %u", rid);
+            continue;
+        }
+
+        // APX OTAR Rx security requires encrypted and authenticated KMMs
+        uint8_t helloMI[MI_LENGTH_BYTES];
+        ::memset(helloMI, 0x00U, MI_LENGTH_BYTES);
+        UInt8Array encryptedHello = cryptKMM(ALGO_AES_256, helloKId, helloMI, hello.get(), payloadSize, true);
+        if (encryptedHello == nullptr) {
+            LogError(LOG_P25, P25_KMM_STR ", unable to outer encrypt DLI Hello, RID = %u, kId = $%04X", rid, helloKId);
             continue;
         }
 
         // AACA-D 12.3 version-0 DLI preamble: Format(1), MFID(1), ALGID(1),
-        // KID(2), MI(9); the Warm-Start itself is unencrypted
+        // KID(2), MI(9); the Hello is outer-encrypted with the subscriber's AES TEK
         std::vector<uint8_t> datagram(14U + payloadSize, 0U);
         datagram[0U] = 0U;
         datagram[1U] = MFG_STANDARD;
-        datagram[2U] = ALGO_UNENCRYPT;
-        SET_UINT16(0U, datagram.data(), 3U);
-        ::memcpy(datagram.data() + 14U, warmStart.get(), payloadSize);
+        datagram[2U] = ALGO_AES_256;
+        SET_UINT16(helloKId, datagram.data(), 3U);
+        ::memcpy(datagram.data() + 5U, helloMI, MI_LENGTH_BYTES);
+        ::memcpy(datagram.data() + 14U, encryptedHello.get(), payloadSize);
 
         sockaddr_in dliAddress;
         ::memset(&dliAddress, 0x00U, sizeof(dliAddress));
@@ -669,19 +1752,11 @@ void P25OTARService::clockRemoteRekeys(uint64_t now)
 
         if (sent) {
             std::lock_guard<std::mutex> lock(m_warmStartMutex);
-            auto it = m_warmStartTransactions.find(rid);
-            if (it != m_warmStartTransactions.end()) {
-                it->second.dliAddress = address;
-                it->second.dliAddressLength = (uint32_t)sizeof(dliAddress);
-                it->second.hasDLIEndpoint = true;
-                it->second.kmfInitiated = true;
-            }
-        } else {
-            eraseWarmStart(rid);
+            m_kmfHelloPending[rid] = monotonicMilliseconds() + REMOTE_REKEY_DLI_HELLO_WAIT_MS;
         }
 
-        LogInfoEx(LOG_P25, P25_KMM_STR ", DLI Warm-Start %s, RID = %u, address = %s:%u",
-            sent ? "sent" : "failed", rid, __IP_FROM_UINT(ipAddr).c_str(), REMOTE_REKEY_DLI_PORT);
+        LogInfoEx(LOG_P25, P25_KMM_STR ", DLI Hello %s, RID = %u, address = %s:%u, algId = $%02X, kId = $%04X",
+            sent ? "sent" : "failed", rid, __IP_FROM_UINT(ipAddr).c_str(), REMOTE_REKEY_DLI_PORT, ALGO_AES_256, helloKId);
     }
 
     for (uint32_t rid : waiting)
@@ -702,6 +1777,7 @@ void P25OTARService::clock(uint32_t ms)
     std::vector<WarmStartTransaction> changeoverRetransmits;
 
     clockRemoteRekeys(now);
+    clockRemoteCommands(now);
 
     // scope is intentional
     {
@@ -852,6 +1928,12 @@ void P25OTARService::close()
         for (auto& entry : m_warmStartTransactions)
             eraseBytes(entry.second.temporaryTEK.data(), entry.second.temporaryTEK.size());
         m_warmStartTransactions.clear();
+
+        for (auto& entry : m_remoteCommands)
+            eraseBytes(entry.second.keyMaterial.data(), entry.second.keyMaterial.size());
+        m_remoteCommands.clear();
+        m_remoteCommandStatus.clear();
+        m_kmfHelloPending.clear();
     }
 
     if (m_socket != nullptr) {
@@ -1332,10 +2414,15 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
 
         if (!frame->verifyMAC(tek, buffer.get(), len)) {
             if (frame->getMessageId() == KMM_MessageType::NAK) {
-                KMMNegativeAck* nack = static_cast<KMMNegativeAck*>(frame.get());
-                LogWarning(LOG_P25, P25_KMM_STR ", received unauthenticated KMM NACK, RSI = %u, rejectedMessageId = $%02X, rejectedMN = %u, status = $%02X (%s), headerMN = %u, macKId = $%04X, macFormat = $%02X",
-                    frame->getSrcLLId(), nack->getNakMessageId(), nack->getMessageNumber(), nack->getStatus(), statusToString(nack->getStatus()).c_str(),
-                    nack->KMMFrame::getMessageNumber(), frame->getMACKId(), frame->getMACFormat());
+                KMMNegativeAck* nack = dynamic_cast<KMMNegativeAck*>(frame.get());
+                if (nack != nullptr) {
+                    LogWarning(LOG_P25, P25_KMM_STR ", received unauthenticated KMM NACK, RSI = %u, rejectedMessageId = $%02X, rejectedMN = %u, status = $%02X (%s), headerMN = %u, macKId = $%04X, macFormat = $%02X",
+                        frame->getSrcLLId(), nack->getNakMessageId(), nack->getMessageNumber(), nack->getStatus(), statusToString(nack->getStatus()).c_str(),
+                        nack->KMMFrame::getMessageNumber(), frame->getMACKId(), frame->getMACFormat());
+                } else {
+                    LogWarning(LOG_P25, P25_KMM_STR ", received unauthenticated short KMM NACK, RSI = %u, headerMN = %u, macKId = $%04X, macFormat = $%02X",
+                        frame->getSrcLLId(), frame->getMessageNumber(), frame->getMACKId(), frame->getMACFormat());
+                }
             }
 
             LogWarning(LOG_P25, P25_KMM_STR ", invalid MAC, RSI = %u", frame->getSrcLLId());
@@ -1467,9 +2554,25 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
         {
             KMMHello* kmm = static_cast<KMMHello*>(frame.get());
             uint8_t respKind = kmm->getResponseKind();
+
+            // a Hello received while a KMF-originated DLI Hello is pending is the
+            // subscriber's reply to that probe; accept it regardless of response kind
+            bool kmfHelloResponse = false;
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto pending = m_kmfHelloPending.find(kmm->getSrcLLId());
+                if (pending != m_kmfHelloPending.end()) {
+                    kmfHelloResponse = true;
+                    m_kmfHelloPending.erase(pending);
+                }
+            }
+
             if (m_verbose) {
                 std::string flagStr;
                 switch (kmm->getFlag()) {
+                case KMM_HelloFlag::IDENT_ONLY:
+                    flagStr = "identity only";
+                    break;
                 case KMM_HelloFlag::REKEY_REQUEST_UKEK:
                     flagStr = "rekey requested with UKEK";
                     break;
@@ -1485,18 +2588,82 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
                     llId, kmm->getFlag(), flagStr.c_str(), auth.authenticated, kmm->getMessageNumber());
             }
 
-            // ignore Response Kind 2 command requests initiated from a SU
-            if (respKind == KMM_ResponseKind::DELAYED) {
-                LogWarning(LOG_P25, P25_KMM_STR ", %s, discarding SU initiated Response Kind 2 command, llId = %u", kmm->toString().c_str(), llId);
-                return nullptr;
-            }
+            if (kmfHelloResponse) {
+                LogInfoEx(LOG_P25, P25_KMM_STR ", KMF DLI Hello response received, RID = %u, flag = $%02X, respKind = %u",
+                    kmm->getSrcLLId(), kmm->getFlag(), respKind);
 
-            // response Kind 1 requests no OTAR response message
-            if (respKind == KMM_ResponseKind::NONE) {
-                if (m_verbose) {
-                    LogInfoEx(LOG_P25, P25_KMM_STR ", %s, Response Kind 1 request, no OTAR response sent, llId = %u", kmm->toString().c_str(), llId);
+                // a queued non-rekey remote command (Inventory/Zeroize/Modify-Key) owns
+                // this DLI exchange; transmit the next authenticated command as the response
+                bool remoteCommandPending = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                    remoteCommandPending = m_remoteCommands.find(kmm->getSrcLLId()) != m_remoteCommands.end();
                 }
-                return nullptr;
+                if (remoteCommandPending) {
+                    if (!auth.authenticated) {
+                        finishRemoteCommand(kmm->getSrcLLId(), false, 0U, "radio DLI Hello was not authenticated");
+                        return nullptr;
+                    }
+                    // the APX only accepts key-management commands after a Warm-Start
+                    // establishes a temporary TEK security context (same exchange used
+                    // by a KMF-initiated rekey); the queued command is sent once the
+                    // radio acknowledges the Temporary Key. If a command session is
+                    // already active (inventory continuation pages) reuse its TEK.
+                    bool warmStartAlreadyActive = false;
+                    if (m_network->m_kmfWarmStart) {
+                        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                        auto warm = m_warmStartTransactions.find(kmm->getSrcLLId());
+                        auto remote = m_remoteCommands.find(kmm->getSrcLLId());
+                        warmStartAlreadyActive = warm != m_warmStartTransactions.end() && warm->second.kmfInitiated &&
+                            warm->second.state == WarmStartState::WAIT_REKEY_ACK && remote != m_remoteCommands.end() &&
+                            remote->second.state == RemoteCommandState::WAIT_DLI_HELLO && remote->second.inventoryStage > 0U;
+                    }
+                    if (m_network->m_kmfWarmStart && !warmStartAlreadyActive) {
+                        UInt8Array warmStart = write_KMM_WarmStart_Command(llId, kmm->getSrcLLId(), payloadSize, true);
+                        if (warmStart == nullptr) {
+                            finishRemoteCommand(kmm->getSrcLLId(), false, 0U, "unable to start Warm-Start for remote command");
+                            return nullptr;
+                        }
+                        const uint64_t now = monotonicMilliseconds();
+                        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                        auto warm = m_warmStartTransactions.find(kmm->getSrcLLId());
+                        uint16_t temporaryKId = 0U;
+                        if (warm != m_warmStartTransactions.end()) {
+                            warm->second.kmfInitiated = true;
+                            temporaryKId = warm->second.temporaryKId;
+                        }
+                        auto remote = m_remoteCommands.find(kmm->getSrcLLId());
+                        if (remote != m_remoteCommands.end()) {
+                            remote->second.state = RemoteCommandState::WAIT_WARM_START_ACK;
+                            remote->second.warmStartUsed = true;
+                            remote->second.warmStartKId = temporaryKId;
+                            remote->second.responseDeadline = now + WARM_START_TIMEOUT_MS;
+                            remote->second.updatedAt = unixMillisecondsNow();
+                        }
+                        LogInfoEx(LOG_P25, P25_KMM_STR ", remote command awaiting Warm-Start acknowledgment, RID = %u, temporaryKId = $%04X",
+                            kmm->getSrcLLId(), temporaryKId);
+                        return warmStart;
+                    }
+                    UInt8Array remote = next_Remote_Command(kmm->getSrcLLId(), auth, payloadSize);
+                    if (remote == nullptr) {
+                        finishRemoteCommand(kmm->getSrcLLId(), false, 0U, "unable to build remote command");
+                    }
+                    return remote;
+                }
+            } else {
+                // ignore Response Kind 2 command requests initiated from a SU
+                if (respKind == KMM_ResponseKind::DELAYED) {
+                    LogWarning(LOG_P25, P25_KMM_STR ", %s, discarding SU initiated Response Kind 2 command, llId = %u", kmm->toString().c_str(), llId);
+                    return nullptr;
+                }
+
+                // response Kind 1 requests no OTAR response message
+                if (respKind == KMM_ResponseKind::NONE) {
+                    if (m_verbose) {
+                        LogInfoEx(LOG_P25, P25_KMM_STR ", %s, Response Kind 1 request, no OTAR response sent, llId = %u", kmm->toString().c_str(), llId);
+                    }
+                    return nullptr;
+                }
             }
 
             // respond with No-Service if KMF services are disabled
@@ -1504,7 +2671,8 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
                 return write_KMM_NoService(llId, kmm->getSrcLLId(), payloadSize, auth);
             else {
                 if (kmm->getFlag() == KMM_HelloFlag::REKEY_REQUEST_UKEK ||
-                    (kmm->getFlag() == KMM_HelloFlag::REKEY_REQUEST_NO_UKEK && m_allowNoUKEKRekey)) {
+                    (kmm->getFlag() == KMM_HelloFlag::REKEY_REQUEST_NO_UKEK && m_allowNoUKEKRekey) ||
+                    (kmfHelloResponse && kmm->getFlag() == KMM_HelloFlag::IDENT_ONLY)) {
                     lookups::RadioId ridEntry = m_network->m_ridLookup->find(kmm->getSrcLLId());
                     if (ridEntry.radioDefault()) {
                         LogInfoEx(LOG_P25, P25_KMM_STR ", %s, rekey denied; RID %u has no key policy entry", kmm->toString().c_str(), kmm->getSrcLLId());
@@ -1530,8 +2698,10 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
                         m_network->subscriberOperations().start(SubscriberOperationStore::Protocol::P25, SubscriberOperationStore::Kind::KMM_REKEY, llId, 0U);
                         if (m_network->m_kmfWarmStart) {
                             // an authenticated Hello proves a common TEK already exists -- otherwise establish
-                            // a temporary security context before sending the Rekey Command
-                            if (auth.authenticated)
+                            // a temporary security context before sending the Rekey Command. A KMF-initiated
+                            // exchange (response to a KMF DLI Hello) always establishes the Warm-Start
+                            // temporary TEK first (TIA-102.AACA-1: Hello -> Warm Start -> Rekey Command).
+                            if (auth.authenticated && !kmfHelloResponse)
                                 return write_KMM_Rekey_Command(llId, kmm->getSrcLLId(), kmm->getFlag(), payloadSize, auth, additionalResponses);
 
                             return write_KMM_WarmStart_Command(llId, kmm->getSrcLLId(), payloadSize, dataLinkIndependent);
@@ -1550,10 +2720,130 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
 
         case KMM_MessageType::NAK:
         {
-            KMMNegativeAck* kmm = static_cast<KMMNegativeAck*>(frame.get());
+            KMMNegativeAck* kmm = dynamic_cast<KMMNegativeAck*>(frame.get());
+            if (kmm == nullptr) {
+                // short (2/3-octet body) NAK returned header-only by the factory;
+                // decode the body tolerantly from the raw frame
+                const uint8_t* rawFrame = buffer.get();
+                const uint32_t declaredLength = ((((uint32_t)rawFrame[1U] << 8U) | rawFrame[2U]) + 3U);
+                const uint32_t bodyOffset = 10U + (frame->getHasMessageNumber() ? 2U : 0U);
+                uint32_t bodyEnd = declaredLength;
+                if (frame->getMACType() == KMM_MAC::DES_MAC) {
+                    if (bodyEnd >= 7U) bodyEnd -= 7U;
+                } else if (frame->getMACType() == KMM_MAC::ENH_MAC) {
+                    if (bodyEnd >= 13U) bodyEnd -= 13U;
+                }
+                uint8_t ackId = 0U, status = KMM_Status::UNKNOWN;
+                uint16_t nakMN = 0U;
+                if (bodyOffset <= bodyEnd && parseNegativeAck(rawFrame + bodyOffset, bodyEnd - bodyOffset, ackId, status, nakMN)) {
+                    LogWarning(LOG_P25, P25_KMM_STR ", authenticated short KMM NAK, llId = %u, rejectedMessageId = $%02X, status = $%02X (%s)", llId, ackId, status, statusToString(status).c_str());
+                    bool remoteCommand = false;
+                    bool remoteInventorySkip = false;
+                    bool remoteInventoryPartial = false;
+                    uint32_t remoteInventoryValue = 0U;
+                    std::string remoteError;
+                    {
+                        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                        auto it = m_remoteCommands.find(frame->getSrcLLId());
+                        if (it != m_remoteCommands.end() &&
+                            (it->second.state == RemoteCommandState::COMMAND_SENT ||
+                             it->second.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS)) {
+                            remoteCommand = true;
+                            if (it->second.type == RemoteCommandType::INVENTORY && it->second.inventoryStage == 1U) {
+                                remoteInventorySkip = true;
+                                it->second.inventoryStage = 2U;
+                            } else if (it->second.type == RemoteCommandType::INVENTORY && it->second.inventoryStage >= 2U) {
+                                remoteInventoryPartial = true;
+                                remoteInventoryValue = (uint32_t)it->second.activeKeys.size();
+                            } else {
+                                remoteError = "radio NAK status $" + std::to_string((uint32_t)status) + " (" + statusToString(status) + ") status=" + std::to_string((uint32_t)status);
+                            }
+                        }
+                    }
+                    if (remoteCommand) {
+                        if (remoteInventoryPartial) {
+                            LogWarning(LOG_P25, P25_KMM_STR ", radio NAK status $%02X during ListActiveKeys; completing inventory with keyset list only, RSI = %u", status, frame->getSrcLLId());
+                            finishRemoteCommand(frame->getSrcLLId(), true, remoteInventoryValue, std::string());
+                            return nullptr;
+                        } else if (remoteInventorySkip) {
+                            // the radio is awaiting the next command in the same DLI
+                            // session; send the ListActiveKeys stage immediately
+                            UInt8Array next = next_Remote_Command(frame->getSrcLLId(), auth, payloadSize);
+                            if (next == nullptr) {
+                                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                                auto it = m_remoteCommands.find(frame->getSrcLLId());
+                                if (it != m_remoteCommands.end()) {
+                                    it->second.state = RemoteCommandState::WAIT_DLI_HELLO;
+                                    it->second.nextDliAttemptAt = monotonicMilliseconds();
+                                    it->second.dliDeadline = monotonicMilliseconds() + REMOTE_CMD_RESPONSE_TIMEOUT_MS;
+                                }
+                            }
+                            return next;
+                        } else {
+                            finishRemoteCommand(frame->getSrcLLId(), false, status, remoteError);
+                        }
+                    }
+                    return nullptr;
+                }
+                return nullptr;
+            }
             LogWarning(LOG_P25, P25_KMM_STR ", authenticated %s, llId = %u, rejectedMessageId = $%02X, rejectedMN = %u, status = $%02X (%s), headerMN = %u",
                 kmm->toString().c_str(), llId, kmm->getNakMessageId(), kmm->getMessageNumber(), kmm->getStatus(), statusToString(kmm->getStatus()).c_str(),
                 kmm->KMMFrame::getMessageNumber());
+
+            // a NAK received while a KMF-initiated remote command is outstanding fails
+            // that command; inventory's optional inactive-keyset step is skipped instead
+            bool remoteCommandNAK = false;
+            bool remoteInventorySkip = false;
+            bool remoteInventoryPartial = false;
+            uint32_t remoteInventoryValue = 0U;
+            std::string remoteError;
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto it = m_remoteCommands.find(kmm->getSrcLLId());
+                if (it != m_remoteCommands.end() &&
+                    (it->second.state == RemoteCommandState::WAIT_WARM_START_ACK ||
+                     it->second.state == RemoteCommandState::COMMAND_SENT ||
+                     it->second.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS)) {
+                    remoteCommandNAK = true;
+                    if (it->second.type == RemoteCommandType::INVENTORY && it->second.inventoryStage == 1U) {
+                        remoteInventorySkip = true;
+                        it->second.inventoryStage = 2U;
+                    } else if (it->second.type == RemoteCommandType::INVENTORY && it->second.inventoryStage >= 2U) {
+                        remoteInventoryPartial = true;
+                        remoteInventoryValue = (uint32_t)it->second.activeKeys.size();
+                    } else {
+                        char buf[96];
+                        ::snprintf(buf, sizeof(buf), "radio NAK status $%02X (%s)", kmm->getStatus(), statusToString(kmm->getStatus()).c_str());
+                        remoteError = buf;
+                        remoteError += " status=" + std::to_string((uint32_t)kmm->getStatus());
+                    }
+                }
+            }
+            if (remoteCommandNAK) {
+                if (remoteInventoryPartial) {
+                    LogWarning(LOG_P25, P25_KMM_STR ", radio NAK status $%02X during ListActiveKeys; completing inventory with keyset list only, RSI = %u", kmm->getStatus(), kmm->getSrcLLId());
+                    finishRemoteCommand(kmm->getSrcLLId(), true, remoteInventoryValue, std::string());
+                    return nullptr;
+                } else if (remoteInventorySkip) {
+                    LogWarning(LOG_P25, P25_KMM_STR ", inactive keyset inventory NAK'd, continuing with active keys, RSI = %u", kmm->getSrcLLId());
+                    // the radio is awaiting the next command; send the ListActiveKeys stage immediately
+                    UInt8Array next = next_Remote_Command(kmm->getSrcLLId(), auth, payloadSize);
+                    if (next == nullptr) {
+                        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                        auto it = m_remoteCommands.find(kmm->getSrcLLId());
+                        if (it != m_remoteCommands.end()) {
+                            it->second.state = RemoteCommandState::WAIT_DLI_HELLO;
+                            it->second.nextDliAttemptAt = monotonicMilliseconds();
+                            it->second.dliDeadline = monotonicMilliseconds() + REMOTE_CMD_RESPONSE_TIMEOUT_MS;
+                        }
+                    }
+                    return next;
+                } else {
+                    finishRemoteCommand(kmm->getSrcLLId(), false, kmm->getStatus(), remoteError);
+                }
+                return nullptr;
+            }
 
             // AACA-D 8.2.1: an authenticated Invalid Message Number NAK for
             // an outstanding Rekey starts a same-RSI Change-RSI procedure.
@@ -1680,6 +2970,105 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
                 for (auto entry : kmm->getKeyStatus()) {
                     LogInfoEx(LOG_P25, P25_KMM_STR ", %s, llId = %u, algId = $%02X, kId = $%04X, status = $%02X (%s)", kmm->toString().c_str(),
                         llId, entry.algId(), entry.kId(), entry.status(), statusToString(entry.status()).c_str());
+                }
+            }
+
+            // handle the Warm-Start acknowledgment that precedes a KMF-initiated
+            // Inventory/Zeroize/Modify-Key remote command
+            if (kmm->getAckMessageId() == KMM_MessageType::WARM_START_CMD) {
+                bool remoteWarmStartAck = false;
+                uint16_t expectedTemporaryKId = 0U;
+                {
+                    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                    auto it = m_remoteCommands.find(kmm->getSrcLLId());
+                    if (it != m_remoteCommands.end() && it->second.state == RemoteCommandState::WAIT_WARM_START_ACK) {
+                        remoteWarmStartAck = true;
+                        expectedTemporaryKId = it->second.warmStartKId;
+                    }
+                }
+                if (remoteWarmStartAck) {
+                    bool temporaryKeyAccepted = false;
+                    for (const auto& status : kmm->getKeyStatus()) {
+                        if (status.algId() == ALGO_AES_256 && status.kId() == expectedTemporaryKId &&
+                            status.status() == KMM_Status::CMD_PERFORMED)
+                            temporaryKeyAccepted = true;
+                    }
+                    if (!temporaryKeyAccepted) {
+                        finishRemoteCommand(kmm->getSrcLLId(), false, 0U, "radio rejected Warm-Start temporary key");
+                        return nullptr;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                        auto warm = m_warmStartTransactions.find(kmm->getSrcLLId());
+                        if (warm != m_warmStartTransactions.end()) {
+                            warm->second.state = WarmStartState::WAIT_REKEY_ACK;
+                            warm->second.deadline = monotonicMilliseconds() + WARM_START_TIMEOUT_MS;
+                        }
+                    }
+                    UInt8Array remote = next_Remote_Command(kmm->getSrcLLId(), auth, payloadSize);
+                    if (remote == nullptr)
+                        finishRemoteCommand(kmm->getSrcLLId(), false, 0U, "unable to build remote command after Warm-Start");
+                    return remote;
+                }
+            }
+
+            // handle a Modify-Key acknowledgment while a KMF-initiated Modify-Key
+            // (or erase key) remote command is outstanding for this RSI
+            if (kmm->getAckMessageId() == KMM_MessageType::MODIFY_KEY_CMD) {
+                bool remoteModify = false;
+                bool modifySuccess = true;
+                std::string modifyError;
+                uint32_t statusCount = 0U;
+                uint32_t resultValue = 0U;
+                {
+                    std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                    auto it = m_remoteCommands.find(kmm->getSrcLLId());
+                    if (it != m_remoteCommands.end() && it->second.type == RemoteCommandType::MODIFY_KEY &&
+                        (it->second.state == RemoteCommandState::COMMAND_SENT ||
+                         it->second.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS)) {
+                        remoteModify = true;
+                        RemoteCommand& cmd = it->second;
+                        for (const auto& entry : kmm->getKeyStatus()) {
+                            RemoteKeyStatus status;
+                            status.algId = entry.algId();
+                            status.kid = entry.kId();
+                            status.status = entry.status();
+                            cmd.modifyStatuses.push_back(status);
+                            statusCount++;
+                        }
+                        if (!cmd.modifyErase) {
+                            for (const auto& entry : cmd.modifyStatuses) {
+                                if (entry.status != KMM_Status::CMD_PERFORMED) {
+                                    modifySuccess = false;
+                                    modifyError = "radio reported key status ";
+                                    modifyError += std::to_string((uint32_t)entry.status);
+                                    modifyError += " for kid ";
+                                    modifyError += std::to_string((uint32_t)entry.kid);
+                                    break;
+                                }
+                            }
+                            if (modifySuccess && statusCount == 0U) {
+                                modifySuccess = false;
+                                modifyError = "radio acknowledgment contained no key statuses";
+                            }
+                        }
+                        // erase is accepted with zero or more statuses, all reported CMD_PERFORMED
+                        if (cmd.modifyErase) {
+                            for (const auto& entry : cmd.modifyStatuses) {
+                                if (entry.status != KMM_Status::CMD_PERFORMED) {
+                                    modifySuccess = false;
+                                    modifyError = "radio reported erase status ";
+                                    modifyError += std::to_string((uint32_t)entry.status);
+                                    break;
+                                }
+                            }
+                        }
+                        resultValue = statusCount;
+                    }
+                }
+                if (remoteModify) {
+                    finishRemoteCommand(kmm->getSrcLLId(), modifySuccess, resultValue, modifyError);
+                    return nullptr;
                 }
             }
 
@@ -1869,6 +3258,132 @@ UInt8Array P25OTARService::processKMM(const uint8_t* data, uint32_t len, uint32_
             KMMUnableToDecrypt* kmm = static_cast<KMMUnableToDecrypt*>(frame.get());
             LogInfoEx(LOG_P25, P25_KMM_STR ", %s, llId = %u, status = $%02X (%s)", kmm->toString().c_str(),
                 llId, kmm->getStatus(), statusToString(kmm->getStatus()).c_str());
+            bool remoteFailed = false;
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto it = m_remoteCommands.find(frame->getSrcLLId());
+                if (it != m_remoteCommands.end() &&
+                    (it->second.state == RemoteCommandState::WAIT_WARM_START_ACK ||
+                     it->second.state == RemoteCommandState::COMMAND_SENT ||
+                     it->second.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS)) {
+                    remoteFailed = true;
+                }
+            }
+            if (remoteFailed) {
+                finishRemoteCommand(frame->getSrcLLId(), false, kmm->getStatus(),
+                    "radio could not decrypt the remote command (UNABLE_TO_DECRYPT)");
+            }
+        }
+        break;
+
+        case KMM_MessageType::INVENTORY_RSP:
+        {
+            LogInfoEx(LOG_P25, P25_KMM_STR ", %s, llId = %u, RSI = %u", frame->toString().c_str(), llId, frame->getSrcLLId());
+
+            // decode directly from the raw frame body; the legacy factory response
+            // classes do not match the KFDtool/APX 0xFD ListActiveKeys layout
+            const uint8_t* rawFrame = buffer.get();
+            const uint32_t declaredLength = ((((uint32_t)rawFrame[1U] << 8U) | rawFrame[2U]) + 3U);
+            const uint32_t bodyOffset = 10U + (frame->getHasMessageNumber() ? 2U : 0U);
+            uint32_t bodyEnd = declaredLength;
+            const uint8_t macType = frame->getMACType();
+            if (macType == KMM_MAC::DES_MAC) {
+                if (bodyEnd >= 7U)
+                    bodyEnd -= 7U;
+            } else if (macType == KMM_MAC::ENH_MAC) {
+                if (bodyEnd >= 13U)
+                    bodyEnd -= 13U;
+            }
+            if (bodyOffset > bodyEnd || (bodyEnd - bodyOffset) < 1U) {
+                LogWarning(LOG_P25, P25_KMM_STR ", truncated inventory response, RSI = %u", frame->getSrcLLId());
+                return nullptr;
+            }
+            const uint8_t* body = rawFrame + bodyOffset;
+            const uint32_t bodyLength = bodyEnd - bodyOffset;
+
+            bool remoteInventory = false;
+            bool inventoryDone = false;
+            bool inventoryFailed = false;
+            bool inventoryContinueDli = false;
+            std::string inventoryError;
+            uint32_t resultValue = 0U;
+            uint32_t activeKeysets = 0U;
+            uint32_t inactiveKeysets = 0U;
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto it = m_remoteCommands.find(frame->getSrcLLId());
+                if (it != m_remoteCommands.end() && it->second.type == RemoteCommandType::INVENTORY &&
+                    (it->second.state == RemoteCommandState::COMMAND_SENT ||
+                     it->second.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS)) {
+                    remoteInventory = true;
+                    RemoteCommand& cmd = it->second;
+                    if (!parseInventoryResponse(cmd, body, bodyLength)) {
+                        inventoryFailed = true;
+                        inventoryError = "unable to parse inventory response";
+                    } else {
+                        cmd.updatedAt = unixMillisecondsNow();
+                        resultValue = (uint32_t)cmd.activeKeys.size();
+                        activeKeysets = (uint32_t)cmd.activeKeysetIds.size();
+                        inactiveKeysets = (uint32_t)cmd.inactiveKeysetIds.size();
+
+                        if (cmd.inventoryStage <= 1U) {
+                            // keyset ID list response; move to the next inventory stage
+                            cmd.state = RemoteCommandState::WAIT_DLI_HELLO;
+                            cmd.inventoryStage = (cmd.inventoryStage == 0U) ? 1U : 2U;
+                            cmd.dliAttempts = 0U;
+                            cmd.nextDliAttemptAt = 0U;
+                            cmd.dliDeadline = monotonicMilliseconds() + REMOTE_CMD_RESPONSE_TIMEOUT_MS;
+                            // if the response arrived over DLI the subscriber is already in
+                            // the exchange; the next command is returned as the DLI response
+                            inventoryContinueDli = dataLinkIndependent;
+                        } else if (cmd.inventoryMarker != 0U && cmd.inventoryRounds < REMOTE_CMD_MAX_INVENTORY_ROUNDS) {
+                            // more active-key pages to request with the returned marker
+                            cmd.state = RemoteCommandState::WAIT_DLI_HELLO;
+                            cmd.dliAttempts = 0U;
+                            cmd.nextDliAttemptAt = 0U;
+                            cmd.dliDeadline = monotonicMilliseconds() + REMOTE_CMD_RESPONSE_TIMEOUT_MS;
+                            inventoryContinueDli = dataLinkIndependent;
+                        } else {
+                            inventoryDone = true;
+                        }
+                    }
+                }
+            }
+
+            if (remoteInventory) {
+                if (inventoryFailed) {
+                    finishRemoteCommand(frame->getSrcLLId(), false, 0U, inventoryError);
+                } else if (inventoryDone) {
+                    LogInfoEx(LOG_P25, P25_KMM_STR ", remote inventory complete, RSI = %u, activeKeysets = %u, inactiveKeysets = %u, activeKeys = %u",
+                        frame->getSrcLLId(), activeKeysets, inactiveKeysets, resultValue);
+                    finishRemoteCommand(frame->getSrcLLId(), true, resultValue, std::string());
+                } else if (inventoryContinueDli) {
+                    UInt8Array remote = next_Remote_Command(frame->getSrcLLId(), auth, payloadSize);
+                    if (remote == nullptr)
+                        finishRemoteCommand(frame->getSrcLLId(), false, 0U, "unable to build next inventory command");
+                    return remote;
+                }
+                return nullptr;
+            }
+        }
+        break;
+        case KMM_MessageType::ZEROIZE_RSP:
+        {
+            LogInfoEx(LOG_P25, P25_KMM_STR ", %s, llId = %u, RSI = %u", frame->toString().c_str(), llId, frame->getSrcLLId());
+            bool remoteZeroize = false;
+            {
+                std::lock_guard<std::mutex> lock(m_warmStartMutex);
+                auto it = m_remoteCommands.find(frame->getSrcLLId());
+                if (it != m_remoteCommands.end() && it->second.type == RemoteCommandType::ZEROIZE &&
+                    (it->second.state == RemoteCommandState::COMMAND_SENT ||
+                     it->second.state == RemoteCommandState::INVENTORY_ACTIVE_KEYS)) {
+                    remoteZeroize = true;
+                    it->second.zeroizeOk = true;
+                }
+            }
+            if (remoteZeroize) {
+                finishRemoteCommand(frame->getSrcLLId(), true, 0U, std::string());
+            }
         }
         break;
 
@@ -2477,6 +3992,83 @@ UInt8Array P25OTARService::write_KMM_Rekey_Command(uint32_t llId, uint32_t kmmRS
     }
 
     return firstFrame;
+}
+
+/* Builds an authenticated KMF-originated Hello used to start a DLI rekey exchange. */
+
+UInt8Array P25OTARService::write_KMM_Hello_Command(uint32_t llId, uint32_t kmmRSI, uint32_t* payloadSize,
+    uint8_t flag, uint16_t* macKId)
+{
+    if (payloadSize != nullptr)
+        *payloadSize = 0U;
+    if (macKId != nullptr)
+        *macKId = 0U;
+
+    if (kmmRSI == 0U)
+        return nullptr;
+
+    lookups::RadioId ridEntry = m_network->m_ridLookup->find(kmmRSI);
+    if (ridEntry.radioDefault() || !ridEntry.radioEnabled() || !ridEntry.canRekey()) {
+        LogWarning(LOG_P25, P25_KMM_STR ", cannot build Hello; RID %u has no eligible key policy", kmmRSI);
+        return nullptr;
+    }
+
+    const std::vector<uint16_t> allowedKIds = ridEntry.allowedKIds();
+    EKCKeyItem macTekItem;
+    for (const EKCKeyItem& candidate : m_network->m_cryptoLookup->keys()) {
+        if (candidate.algId() == ALGO_AES_256 &&
+            (allowedKIds.empty() || std::find(allowedKIds.begin(), allowedKIds.end(),
+                (uint16_t)candidate.kId()) != allowedKIds.end())) {
+            macTekItem = candidate;
+            break;
+        }
+    }
+    if (macTekItem.isInvalid()) {
+        for (uint16_t allowedKId : allowedKIds) {
+            macTekItem = resolveTEK(allowedKId, ALGO_AES_256, kmmRSI);
+            if (!macTekItem.isInvalid())
+                break;
+        }
+    }
+    if (macTekItem.isInvalid()) {
+        LogError(LOG_P25, P25_KMM_STR ", cannot build Hello; no authorized AES TEK for RSI = %u", kmmRSI);
+        return nullptr;
+    }
+
+    const uint16_t mn = reserveOutboundMessageNumbers(llId);
+
+    KMMHello outKmm;
+    outKmm.setSrcLLId(m_network->m_kmfRsi);
+    outKmm.setDstLLId(kmmRSI);
+    outKmm.setResponseKind(KMM_ResponseKind::IMMEDIATE);
+    outKmm.setHasMessageNumber(true);
+    outKmm.setMessageNumber(mn);
+    outKmm.setMACType(KMM_MAC::ENH_MAC);
+    outKmm.setMACAlgId(macTekItem.algId());
+    outKmm.setMACKId((uint16_t)macTekItem.kId());
+    outKmm.setMACFormat(KMM_MAC_FORMAT_CBC);
+    outKmm.setFlag(flag);
+
+    const uint32_t length = outKmm.fullLength();
+    UInt8Array encoded = std::make_unique<uint8_t[]>(length);
+    ::memset(encoded.get(), 0x00U, length);
+    outKmm.encode(encoded.get());
+
+    uint8_t macTek[P25DEF::MAX_ENC_KEY_LENGTH_BYTES] = { 0U };
+    macTekItem.getKey(macTek);
+    outKmm.generateMAC(macTek, encoded.get());
+
+    if (macKId != nullptr)
+        *macKId = (uint16_t)macTekItem.kId();
+    if (payloadSize != nullptr)
+        *payloadSize = length;
+
+    if (m_verbose) {
+        LogInfoEx(LOG_P25, P25_KMM_STR ", %s, RSI = %u, MN = %u, flag = $%02X, srcLLId = %u, macKId = $%04X",
+            outKmm.toString().c_str(), kmmRSI, mn, flag, m_network->m_kmfRsi, macTekItem.kId());
+    }
+
+    return encoded;
 }
 
 /* Builds the clear, temporary-TEK-authenticated Warm-Start Command. */

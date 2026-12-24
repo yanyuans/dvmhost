@@ -27,6 +27,9 @@ static std::chrono::seconds operationTimeout(SubscriberOperationStore::Kind kind
     case SubscriberOperationStore::Kind::KMM_REKEY:
     case SubscriberOperationStore::Kind::KMM_CHANGEOVER:
     case SubscriberOperationStore::Kind::KMM_CHANGERSI:
+    case SubscriberOperationStore::Kind::KMM_INVENTORY:
+    case SubscriberOperationStore::Kind::KMM_ZEROIZE:
+    case SubscriberOperationStore::Kind::KMM_MODIFY_KEY:
         // a warm-start OTAR exchange is several stop-and-wait KMM round trips
         // and routinely runs for well over a minute
         return std::chrono::seconds(150U);
@@ -279,6 +282,12 @@ const char* SubscriberOperationStore::kindName(Kind kind)
         return "group-affiliation";
     case Kind::CALL_ALERT_ACK:
         return "call-alert-ack";
+    case Kind::KMM_INVENTORY:
+        return "kmm-inventory";
+    case Kind::KMM_ZEROIZE:
+        return "kmm-zeroize";
+    case Kind::KMM_MODIFY_KEY:
+        return "kmm-modify";
     }
 
     return "unknown";

@@ -1365,17 +1365,6 @@ bool ControlSignaling::processNetwork(uint8_t* data, uint32_t len, lc::LC& contr
                         VALID_DSTID_NET(tsbk->toString(true), dstId);
 
                         IOSP_EXT_FNCT* iosp = static_cast<IOSP_EXT_FNCT*>(tsbk.get());
-                        // FNE-source normalization for console-originated radio check / inhibit commands
-                        const uint32_t extFunc = iosp->getExtendedFunction();
-                        if (extFunc == ExtendedFunctions::CHECK || extFunc == ExtendedFunctions::INHIBIT ||
-                            extFunc == ExtendedFunctions::UNINHIBIT || extFunc == ExtendedFunctions::DYN_REGRP_REQ ||
-                            extFunc == ExtendedFunctions::DYN_REGRP_CANCEL || extFunc == ExtendedFunctions::DYN_REGRP_LOCK ||
-                            extFunc == ExtendedFunctions::DYN_REGRP_UNLOCK) {
-                            if (srcId != WUID_FNE) {
-                                iosp->setSrcId(WUID_FNE);
-                                srcId = WUID_FNE;
-                            }
-                        }
                         if (m_verbose) {
                             LogInfoEx(LOG_NET, P25_TSDU_STR ", %s, serviceType = $%02X, arg = %u, tgt = %u",
                                 tsbk->toString(true).c_str(), iosp->getService(), srcId, dstId);

@@ -105,6 +105,12 @@ namespace network
                  * @brief Clears all queued packets from the scheduler.
                  */
                 void clear();
+                /**
+                 * @brief Removes queued packets for the specified logical link ID.
+                 * @param llId Logical Link ID.
+                 * @returns uint32_t Number of removed packets.
+                 */
+                uint32_t erase(uint32_t llId);
 
             private:
                 uint32_t m_maxFrames;

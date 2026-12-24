@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace network
 {
@@ -142,6 +143,10 @@ namespace network
                      * @brief Indicates whether this binding is authorized.
                      */
                     bool authorized = false;
+                    /**
+                     * @brief Timestamp (milliseconds since the epoch) this binding was last active.
+                     */
+                    uint64_t lastSeen = 0U;
                 };
 
                 // ---------------------------------------------------------------------------
@@ -202,6 +207,13 @@ namespace network
                      */
                     bool erase(uint32_t llId);
                     /**
+                     * @brief Updates the last seen timestamp of an IP binding.
+                     * @param llId The logical link ID of the IP binding to update.
+                     * @param lastSeen Timestamp (milliseconds since the epoch) the binding was last active.
+                     * @return True if the binding was found and updated, false otherwise.
+                     */
+                    bool touch(uint32_t llId, uint64_t lastSeen);
+                    /**
                      * @brief Clears all IP bindings from the registry.
                      */
                     void clear();
@@ -223,6 +235,11 @@ namespace network
                      * @return The number of IP bindings.
                      */
                     size_t size() const noexcept { return m_bindings.size(); }
+                    /**
+                     * @brief Returns a copy of every IP binding in the registry.
+                     * @return A vector containing the IP bindings.
+                     */
+                    std::vector<IPBinding> snapshot() const;
 
                 private:
                     std::unordered_map<uint32_t, IPBinding> m_bindings;

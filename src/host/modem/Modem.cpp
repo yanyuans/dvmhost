@@ -1873,31 +1873,25 @@ bool Modem::writeP25Frame(const uint8_t* data, uint32_t length, bool imm)
         const uint32_t p25Length = length;
         uint32_t serializedLength = 0U;
 
-        // preserve the immediate flag across the serial link so the modem
-        // can transmit grants ahead of queued control-channel frames
-        const uint8_t p25Command = imm ? CMD_P25_DATA_IMM : CMD_P25_DATA;
-
         if (p25Length < 252U) {
             serializedLength = p25Length + 2U;
             buffer[0U] = DVM_SHORT_FRAME_START;
             buffer[1U] = serializedLength;
-            buffer[2U] = p25Command;
+            buffer[2U] = CMD_P25_DATA;
             ::memcpy(buffer + 3U, data + 1U, p25Length - 1U);
         } else {
             serializedLength = p25Length + 3U;
             buffer[0U] = DVM_LONG_FRAME_START;
             buffer[1U] = (serializedLength >> 8U) & 0xFFU;
             buffer[2U] = serializedLength & 0xFFU;
-            buffer[3U] = p25Command;
+            buffer[3U] = CMD_P25_DATA;
             ::memcpy(buffer + 4U, data + 1U, p25Length - 1U);
         }
 
         // write or buffer P25 data to air interface
         // for V.24/DFSI, the modem status space value may lag call startup; do
         // not block initial Net->RF frames solely on stale p25Space
-        // immediate frames are stored in the modem priority FIFO, independent
-        // of the normal P25 FIFO space reported by modem status
-        if (imm || m_p25Space >= p25Length || isV24Connected()) {
+        if (m_p25Space >= p25Length || isV24Connected()) {
             if (m_debug)
                 LogDebugEx(LOG_MODEM, "Modem::writeP25Frame()", "immediate write (len %u)", p25Length);
             if (m_trace)
@@ -1909,13 +1903,11 @@ bool Modem::writeP25Frame(const uint8_t* data, uint32_t length, bool imm)
                 return false;
             }
 
-            if (!imm) {
-                m_p25Space -= p25Length;
-                if ((int32_t)m_p25Space < 0) {
-                    if (m_debug)
-                        LogDebugEx(LOG_MODEM, "Modem::writeP25Frame()", "p25Space underflow, space = %u, length = %u", m_p25Space, p25Length);
-                    m_p25Space = 0U;
-                }
+            m_p25Space -= p25Length;
+            if ((int32_t)m_p25Space < 0) {
+                if (m_debug)
+                    LogDebugEx(LOG_MODEM, "Modem::writeP25Frame()", "p25Space underflow, space = %u, length = %u", m_p25Space, p25Length);
+                m_p25Space = 0U;
             }
         }
         else {

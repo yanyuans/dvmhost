@@ -158,14 +158,32 @@ namespace network
                  * @brief Process a SNDCP data channel grant relayed by a site's control channel.
                  * @param peerId Peer ID of the control channel that issued the grant.
                  * @param llId Logical Link ID of the SU.
+                 * @param dataChannelNo Channel number the SU was granted.
                  */
-                void processSNDCPChannelGrant(uint32_t peerId, uint32_t llId);
+                void processSNDCPChannelGrant(uint32_t peerId, uint32_t llId, uint16_t dataChannelNo);
+
+                /**
+                 * @brief Process a cancel service request from a subscriber leaving the SNDCP data channel.
+                 * @param llId Logical Link ID of the SU.
+                 */
+                void processSNDCPChannelRelease(uint32_t llId);
 
                 /**
                  * @brief Sets the debug flag.
                  * @param debug Debug flag.
                  */
                 void setDebug(bool debug) { m_debug = debug; }
+
+                /**
+                 * @brief Reinstalls host routes for restored SNDCP bindings once the virtual tunnel exists.
+                 */
+                void restoreSNDCPRoutes();
+
+                /**
+                 * @brief Releases all registration, SNDCP binding/IP, route and queued data state for a subscriber.
+                 * @param llId Logical Link ID of the subscriber.
+                 */
+                void releaseSubscriber(uint32_t llId);
 
             private:
                 friend class ::network::P25OTARService;
@@ -290,6 +308,8 @@ namespace network
 
                 std::mutex m_sndcpContextLock;
                 std::unordered_map<uint32_t, SNDCPContext> m_sndcpContexts;
+                uint64_t m_lastSNDCPExpiryCheck = 0U;
+                bool m_sndcpBindingsDirty = false;
 
                 /**
                  * @brief Confirmed trunked (SNDCP) downlink awaiting the subscriber's link-layer ACK.
@@ -482,6 +502,30 @@ namespace network
                  * @param ipAddress Numerical IP address of the subscriber.
                  */
                 void installSNDCPRoute(uint32_t ipAddress);
+                /**
+                 * @brief Helper to remove the host route for a subscriber SNDCP address from the virtual tunnel.
+                 * @param ipAddress Numerical IP address of the subscriber.
+                 */
+                void removeSNDCPRoute(uint32_t ipAddress);
+                /**
+                 * @brief Refreshes the last seen timestamp for an SNDCP binding.
+                 * @param llId Logical Link Address.
+                 * @param now Current timestamp in milliseconds.
+                 */
+                void touchSNDCPBinding(uint32_t llId, uint64_t now);
+                /**
+                 * @brief Expires SNDCP bindings that have been inactive for 48 hours.
+                 * @param now Current timestamp in milliseconds.
+                 */
+                void expireStaleSNDCPBindings(uint64_t now);
+                /**
+                 * @brief Saves the SNDCP IP bindings to the persistent state file.
+                 */
+                void saveSNDCPBindings();
+                /**
+                 * @brief Restores persisted SNDCP IP bindings and routes after a restart.
+                 */
+                void loadSNDCPBindings();
             };
         } // namespace packetdata
     } // namespace callhandler

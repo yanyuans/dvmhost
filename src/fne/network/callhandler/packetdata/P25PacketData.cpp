@@ -64,11 +64,16 @@ const uint32_t CONVENTIONAL_LOCATION_MAX_AGE_MS = 300000U; // 5 minutes
 
 // trunked (SNDCP) downlink paging; kept shorter than the 10 second Ready Timer in the
 // context accept, after which the SU returns to the control channel
-const uint32_t SNDCP_ON_CHANNEL_MS = 60000U;    // milliseconds an SU is taken to stay on the data channel
+const uint32_t SNDCP_ON_CHANNEL_MS = 12000U;    // milliseconds an SU is taken to stay on the data channel (radio drops to CC after ~10s idle)
 const uint32_t SNDCP_PDCH_SETTLE_MS = 1200U;    // milliseconds from a grant to the first outbound PDU
 const uint32_t SNDCP_PAGE_RETRY_MS = 4000U;     // milliseconds between data pages (an SU answers in about 3 seconds)
 const uint32_t SNDCP_PAGE_HOLD_MS = 200U;       // milliseconds between checks while a page is outstanding
 const uint8_t SNDCP_PAGE_MAX = 4U;              // data pages sent before the packet is dropped
+
+// bound subscribers that have not been seen on the packet data service for this long
+// are removed from the persisted binding table so their address can be reused
+const uint64_t SNDCP_BINDING_MAX_IDLE_MS = 48ULL * 60ULL * 60ULL * 1000ULL; // 48 hours
+const uint32_t SNDCP_BINDING_SWEEP_MS = 60000U;                             // milliseconds between expiry checks
 
 // trunked (SNDCP) confirmed downlink retransmission
 const uint32_t SNDCP_LLC_ACK_TIMEOUT_MS = 5000U;    // milliseconds to wait for the link-layer ACK (APX slow ACK / KMM)
@@ -98,6 +103,8 @@ P25PacketData::P25PacketData(TrafficNetwork* network, TagP25Data* tag, bool debu
 {
     assert(network != nullptr);
     assert(tag != nullptr);
+
+    loadSNDCPBindings();
 
     data::Assembler::setVerbose(network->m_verbose);
     data::Assembler::setDumpPDUData(network->m_dumpPacketData);
@@ -565,9 +572,19 @@ bool P25PacketData::pageSubscriber(uint32_t llId, uint8_t nsapi)
     if (ccPeerId == 0U)
         ccPeerId = m_network->findPeerUnitReg(llId);
 
+    if (ccPeerId == 0U)
+        ccPeerId = m_network->findControlChannelPeer();
+
     if (ccPeerId == 0U) {
         LogWarning(LOG_P25, P25_PDU_STR ", no control channel known to page subscriber for remote key delivery, llId = %u", llId);
         return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+        auto it = m_sndcpContexts.find(llId);
+        if (it != m_sndcpContexts.end() && it->second.ccPeerId == 0U)
+            it->second.ccPeerId = ccPeerId;
     }
 
     std::unique_ptr<lc::tsbk::OSP_SNDCP_DATA_PAGE_REQ> osp = std::make_unique<lc::tsbk::OSP_SNDCP_DATA_PAGE_REQ>();
@@ -618,6 +635,7 @@ void P25PacketData::clock(uint32_t ms)
     uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     m_conventionalDataService.expire(now);
     m_locationRegistry.expire(now);
+    expireStaleSNDCPBindings(now);
 
     // retransmit trunked downlinks the SU has not acknowledged (this may queue a packet)
     processSNDCPRetransmit(now);
@@ -684,6 +702,32 @@ void P25PacketData::clock(uint32_t ms)
         uint32_t ccPeerId = 0U, vcPeerId = 0U;
         uint8_t nsapi = 0U, pageCount = 0U;
         uint64_t holdUntil = 0U;
+
+        // a restored SNDCP context has no control-channel peer until a grant is seen;
+        // fall back to the unit registration so an idle SU can still be paged
+        {
+            bool needControlPeer = false;
+            {
+                std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+                auto it = m_sndcpContexts.find(packet->llId);
+                needControlPeer = it != m_sndcpContexts.end() && it->second.ccPeerId == 0U;
+            }
+            if (needControlPeer) {
+                uint32_t registeredPeerId = m_network->findPeerUnitReg(packet->llId);
+                if (registeredPeerId == 0U)
+                    registeredPeerId = m_network->findControlChannelPeer();
+                if (registeredPeerId != 0U) {
+                    std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+                    auto it = m_sndcpContexts.find(packet->llId);
+                    if (it != m_sndcpContexts.end() && it->second.ccPeerId == 0U) {
+                        it->second.ccPeerId = registeredPeerId;
+                        LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP paging peer recovered from unit registration, llId = %u, peer = %u",
+                            packet->llId, registeredPeerId);
+                    }
+                }
+            }
+        }
+
         {
             std::lock_guard<std::mutex> guard(m_sndcpContextLock);
             auto it = m_sndcpContexts.find(packet->llId);
@@ -862,7 +906,56 @@ void P25PacketData::clock(uint32_t ms)
 
 /* Process a SNDCP data channel grant relayed by a site's control channel. */
 
-void P25PacketData::processSNDCPChannelGrant(uint32_t peerId, uint32_t llId)
+void P25PacketData::processSNDCPChannelGrant(uint32_t peerId, uint32_t llId, uint16_t dataChannelNo)
+{
+    if (llId == 0U || llId == WUID_ALL)
+        return;
+
+    // the grant names the traffic channel, not the peer that owns it; match it against
+    // the channel each peer reported at login, so the SU can be reached before it has
+    // sent any uplink data
+    uint32_t vcPeerId = 0U;
+    if (dataChannelNo != 0U) {
+        for (const auto& entry : m_network->peersSnapshot()) {
+            if (entry.second == nullptr)
+                continue;
+
+            json::object peerConfig = entry.second->config();
+            if (!peerConfig["channel"].is<json::object>())
+                continue;
+
+            json::object channel = peerConfig["channel"].get<json::object>();
+            int32_t channelNo = channel["channelNo"].getDefault<int>(-1);
+            if (channelNo <= 0 || (uint32_t)channelNo != dataChannelNo)
+                continue;
+
+            vcPeerId = entry.first;
+            break;
+        }
+    }
+
+    uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    {
+        std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+        SNDCPContext& ctx = m_sndcpContexts[llId];
+        ctx.ccPeerId = peerId;
+        if (vcPeerId != 0U)
+            ctx.vcPeerId = vcPeerId;
+        ctx.grantedAt = now;
+        ctx.onChannelUntil = now + SNDCP_ON_CHANNEL_MS;
+        ctx.pageCount = 0U;
+        ctx.nextPageAt = 0U;
+    }
+
+    touchSNDCPBinding(llId, now);
+
+    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP data channel grant, llId = %u, peer = %u, chNo = %u, vcPeer = %u",
+        llId, peerId, dataChannelNo, vcPeerId);
+}
+
+/* Process a cancel service request from a subscriber leaving the SNDCP data channel. */
+
+void P25PacketData::processSNDCPChannelRelease(uint32_t llId)
 {
     if (llId == 0U || llId == WUID_ALL)
         return;
@@ -870,15 +963,18 @@ void P25PacketData::processSNDCPChannelGrant(uint32_t peerId, uint32_t llId)
     uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     {
         std::lock_guard<std::mutex> guard(m_sndcpContextLock);
-        SNDCPContext& ctx = m_sndcpContexts[llId];
-        ctx.ccPeerId = peerId;
-        ctx.grantedAt = now;
-        ctx.onChannelUntil = now + SNDCP_ON_CHANNEL_MS;
+        auto it = m_sndcpContexts.find(llId);
+        if (it == m_sndcpContexts.end())
+            return;
+        SNDCPContext& ctx = it->second;
+        if (now >= ctx.onChannelUntil)
+            return;
+        ctx.onChannelUntil = now;
         ctx.pageCount = 0U;
         ctx.nextPageAt = 0U;
     }
 
-    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP data channel grant, llId = %u, peer = %u", llId, peerId);
+    LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP data channel released by subscriber, llId = %u", llId);
 }
 
 /* Helper to cleanup any call's left in a dangling state without any further updates. */
@@ -1065,6 +1161,7 @@ void P25PacketData::touchSNDCPContext(uint32_t llId, uint32_t peerId)
 
     it->second.vcPeerId = peerId;
     it->second.onChannelUntil = now + SNDCP_ON_CHANNEL_MS;
+    touchSNDCPBinding(llId, now);
 }
 
 /* Helper to dispatch PDU user data. */
@@ -1616,6 +1713,7 @@ bool P25PacketData::processSNDCPUserData(RxStatus* status, uint32_t peerId)
                     binding.nsapi = nsapi;
                     binding.hasNSAPI = true;
                     binding.authorized = true;
+                    binding.lastSeen = now;
                     if (m_bindingRegistry.upsert(binding)) {
                         SNDCPContext& ctx = m_sndcpContexts[llId];
                         ctx.active = true;
@@ -1623,6 +1721,7 @@ bool P25PacketData::processSNDCPUserData(RxStatus* status, uint32_t peerId)
                         m_neighborCache.observe(llId, srcIP);
                         installSNDCPRoute(srcIP);
                         m_dataLinkManager.setReady(llId, true);
+                        saveSNDCPBindings();
                         it = m_sndcpContexts.find(llId);
                         recovered = true;
                         LogWarning(LOG_P25, P25_PDU_STR ", recovered SNDCP context after restart, llId = %u, nsapi = %u, ipAddr = %s",
@@ -1638,6 +1737,7 @@ bool P25PacketData::processSNDCPUserData(RxStatus* status, uint32_t peerId)
 
         it->second.vcPeerId = peerId;
         it->second.onChannelUntil = now + SNDCP_ON_CHANNEL_MS;
+        touchSNDCPBinding(llId, now);
     }
 
     // strip the SNDCP header, leaving a bare IPv4 datagram
@@ -1677,6 +1777,7 @@ bool P25PacketData::commitSNDCPActivation(DataHeader& responseHeader, uint8_t* r
     binding.nsapi = nsapi;
     binding.hasNSAPI = true;
     binding.authorized = true;
+    binding.lastSeen = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     if (!m_bindingRegistry.upsert(binding)) {
         LogError(LOG_P25, P25_PDU_STR ", failed to commit SNDCP context binding, llId = %u, ipAddr = %s",
             llId, __IP_FROM_UINT(ipAddress).c_str());
@@ -1694,6 +1795,8 @@ bool P25PacketData::commitSNDCPActivation(DataHeader& responseHeader, uint8_t* r
         ctx.active = true;
         ctx.nsapi = nsapi;
     }
+
+    saveSNDCPBindings();
 
     clearSNDCPPendingAck(llId);
 
@@ -1730,8 +1833,7 @@ bool P25PacketData::processConvDataReg(RxStatus* status)
         status->pduUserData, status->pduUserDataLength, headerLlId, provisioning);
 
     if (result.decision == RegistrationDecision::DISCONNECTED) {
-        m_neighborCache.erase(registration.llId);
-        m_locationRegistry.erase(registration.llId, AccessMode::CONVENTIONAL);
+        releaseSubscriber(registration.llId);
         LogInfoEx(LOG_P25, P25_PDU_STR ", DISCONNECT, llId = %u", registration.llId);
         return true;
     }
@@ -2012,22 +2114,7 @@ bool P25PacketData::processSNDCPControl(RxStatus* status)
             LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP context deactivation request, llId = %u, deactType = %02X", llId,
                 isp->getDeactType());
 
-            m_neighborCache.erase(llId);
-            const IPBinding* binding = m_bindingRegistry.findByLLId(llId);
-            if (binding != nullptr && binding->convergenceMode == DataConvergenceMode::SNDCP)
-                m_bindingRegistry.erase(llId);
-
-            m_dataLinkManager.erase(llId);
-
-            // scope is intentional
-            {
-                std::lock_guard<std::mutex> guard(m_sndcpContextLock);
-                auto ctx = m_sndcpContexts.find(llId);
-                if (ctx != m_sndcpContexts.end())
-                    ctx->second.active = false;
-            }
-
-            clearSNDCPPendingAck(llId);
+            releaseSubscriber(llId);
 
             // send ACK response
             write_PDU_Ack_Response(PDUAckClass::ACK, PDUAckType::ACK, 
@@ -2224,7 +2311,8 @@ uint32_t P25PacketData::getIPAddress(uint32_t llId)
     // provisioned RID addresses are authoritative; ARP is discovery only and
     // must never create packet-data authorization
     lookups::RadioId rid = m_network->m_ridLookup->find(llId);
-    if (!rid.radioDefault() && rid.radioEnabled() && !rid.radioIPAddress().empty()) {
+    if (m_network->findPeerUnitReg(llId) != 0U &&
+        !rid.radioDefault() && rid.radioEnabled() && !rid.radioIPAddress().empty()) {
         uint32_t ipAddr = __IP_FROM_STR(rid.radioIPAddress());
         if (ipAddr != 0U && m_conventionalDataService.installStatic(llId, ipAddr)) {
             installSNDCPRoute(ipAddr);
@@ -2257,7 +2345,7 @@ uint32_t P25PacketData::getLLIdAddress(uint32_t addr)
         }
         return false; 
     });
-    if (it != ridTable.end()) {
+    if (it != ridTable.end() && m_network->findPeerUnitReg(it->first) != 0U) {
         if (m_conventionalDataService.installStatic(it->first, addr)) {
             installSNDCPRoute(addr);
             return it->first;
@@ -2391,4 +2479,236 @@ void P25PacketData::installSNDCPRoute(uint32_t ipAddress)
             vtunName.c_str(), srcAddress.empty() ? "" : " src ", srcAddress.c_str());
     }
 #endif // !defined(_WIN32)
+}
+
+/* Removes the host route for a subscriber SNDCP address through the virtual tunnel. */
+
+void P25PacketData::removeSNDCPRoute(uint32_t ipAddress)
+{
+#if !defined(_WIN32)
+    if (ipAddress == 0U || m_network == nullptr || m_network->m_host == nullptr ||
+        !m_network->m_host->m_vtunEnabled || m_network->m_host->m_tun == nullptr) {
+        return;
+    }
+
+    yaml::Node vtunConf = m_network->m_host->m_conf["vtun"];
+    std::string vtunName = vtunConf["interfaceName"].as<std::string>("fne0");
+    if (vtunName.empty() || vtunName.size() > IFNAMSIZ - 1) {
+        LogWarning(LOG_P25, P25_PDU_STR ", refusing SNDCP route removal, invalid tunnel interface name");
+        return;
+    }
+    for (char c : vtunName) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) {
+            LogWarning(LOG_P25, P25_PDU_STR ", refusing SNDCP route removal, invalid tunnel interface name");
+            return;
+        }
+    }
+
+    std::string cmd = "/usr/sbin/ip route del " + __IP_FROM_UINT(ipAddress) + "/32 dev " + vtunName + " > /dev/null 2>&1";
+    int rc = ::system(cmd.c_str());
+    if (rc != 0) {
+        LogWarning(LOG_P25, P25_PDU_STR ", failed to remove SNDCP route %s/32 dev %s (rc = %d)",
+            __IP_FROM_UINT(ipAddress).c_str(), vtunName.c_str(), rc);
+    } else {
+        LogInfoEx(LOG_P25, P25_PDU_STR ", SNDCP route %s/32 dev %s removed", __IP_FROM_UINT(ipAddress).c_str(),
+            vtunName.c_str());
+    }
+#endif // !defined(_WIN32)
+}
+
+/* Refreshes the last seen timestamp for an SNDCP binding. */
+
+void P25PacketData::touchSNDCPBinding(uint32_t llId, uint64_t now)
+{
+    if (llId == 0U || llId == WUID_ALL)
+        return;
+
+    if (m_bindingRegistry.touch(llId, now))
+        m_sndcpBindingsDirty = true;
+}
+
+/* Expires SNDCP bindings that have been inactive for 48 hours. */
+
+void P25PacketData::expireStaleSNDCPBindings(uint64_t now)
+{
+    if (m_lastSNDCPExpiryCheck != 0U && now - m_lastSNDCPExpiryCheck < SNDCP_BINDING_SWEEP_MS)
+        return;
+    m_lastSNDCPExpiryCheck = now;
+
+    bool expired = false;
+    const std::vector<IPBinding> bindings = m_bindingRegistry.snapshot();
+    for (const IPBinding& binding : bindings) {
+        if (binding.convergenceMode != DataConvergenceMode::SNDCP || binding.link.llId == 0U || binding.ipAddress == 0U)
+            continue;
+        if (binding.lastSeen == 0U || now <= binding.lastSeen)
+            continue;
+        if (now - binding.lastSeen < SNDCP_BINDING_MAX_IDLE_MS)
+            continue;
+        if (!m_bindingRegistry.erase(binding.link.llId))
+            continue;
+
+        removeSNDCPRoute(binding.ipAddress);
+        m_neighborCache.erase(binding.link.llId);
+        m_dataLinkManager.erase(binding.link.llId);
+        clearSNDCPPendingAck(binding.link.llId);
+        {
+            std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+            m_sndcpContexts.erase(binding.link.llId);
+        }
+
+        LogInfoEx(LOG_P25, P25_PDU_STR ", expired SNDCP binding after 48 hours of inactivity, llId = %u, ipAddr = %s",
+            binding.link.llId, __IP_FROM_UINT(binding.ipAddress).c_str());
+        expired = true;
+    }
+
+    if (expired || m_sndcpBindingsDirty)
+        saveSNDCPBindings();
+}
+
+/* Releases all registration, SNDCP binding/IP, route and queued data state for a subscriber. */
+
+void P25PacketData::releaseSubscriber(uint32_t llId)
+{
+    if (llId == 0U || llId == WUID_ALL)
+        return;
+
+    uint32_t ipAddress = 0U;
+    const IPBinding* binding = m_bindingRegistry.findByLLId(llId);
+    if (binding != nullptr && binding->ipAddress != 0U)
+        ipAddress = binding->ipAddress;
+
+    const RouteNeighbor* neighbor = m_neighborCache.findBySubscriberId(llId);
+    if (neighbor != nullptr && neighbor->ipAddress != 0U && neighbor->ipAddress != ipAddress) {
+        removeSNDCPRoute(neighbor->ipAddress);
+    }
+
+    if (m_bindingRegistry.erase(llId) && ipAddress != 0U)
+        removeSNDCPRoute(ipAddress);
+    m_conventionalDataService.eraseRegistration(llId);
+
+    m_neighborCache.erase(llId);
+    m_dataLinkManager.erase(llId);
+    clearSNDCPPendingAck(llId);
+    {
+        std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+        m_sndcpContexts.erase(llId);
+    }
+    m_locationRegistry.erase(llId, AccessMode::CONVENTIONAL);
+    m_locationRegistry.erase(llId, AccessMode::TRUNKED);
+    m_packetScheduler.erase(llId);
+
+    saveSNDCPBindings();
+
+    LogInfoEx(LOG_P25, P25_PDU_STR ", released subscriber bindings and IP state, llId = %u, ipAddr = %s",
+        llId, ipAddress != 0U ? __IP_FROM_UINT(ipAddress).c_str() : "none");
+}
+
+/* Saves the SNDCP IP bindings to the persistent state file. */
+
+void P25PacketData::saveSNDCPBindings()
+{
+    static const char* SNDCP_BINDINGS_STATE_FILE = "/etc/dvm/sndcp_bindings.state";
+
+    // only bindings bound to a real RID are worth restoring; conventional ones are rediscovered
+    std::vector<IPBinding> bindings = m_bindingRegistry.snapshot();
+
+    std::string tmpPath = std::string(SNDCP_BINDINGS_STATE_FILE) + ".tmp";
+    FILE* state = ::fopen(tmpPath.c_str(), "wb");
+    if (state == nullptr) {
+        LogWarning(LOG_P25, P25_PDU_STR ", unable to write SNDCP binding state file %s", SNDCP_BINDINGS_STATE_FILE);
+        return;
+    }
+
+    for (const IPBinding& binding : bindings) {
+        if (binding.link.llId == 0U || binding.ipAddress == 0U)
+            continue;
+        if (binding.convergenceMode != DataConvergenceMode::SNDCP)
+            continue;
+
+        ::fprintf(state, "%u %u %u %u %u %u %llu\n", binding.link.llId, binding.ipAddress,
+            (uint32_t)binding.accessMode, (uint32_t)binding.convergenceMode,
+            (uint32_t)binding.origin, (uint32_t)binding.nsapi,
+            (unsigned long long)binding.lastSeen);
+    }
+    ::fflush(state);
+    ::fclose(state);
+
+    ::rename(tmpPath.c_str(), SNDCP_BINDINGS_STATE_FILE);
+    m_sndcpBindingsDirty = false;
+}
+
+/* Restores persisted SNDCP IP bindings and routes after a restart. */
+
+void P25PacketData::loadSNDCPBindings()
+{
+    static const char* SNDCP_BINDINGS_STATE_FILE = "/etc/dvm/sndcp_bindings.state";
+
+    FILE* state = ::fopen(SNDCP_BINDINGS_STATE_FILE, "rb");
+    if (state == nullptr)
+        return;
+
+    uint32_t restored = 0U;
+    const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    char line[256];
+    while (::fgets(line, sizeof(line), state) != nullptr) {
+        unsigned int llId = 0U, ipAddress = 0U, accessMode = 0U, convergenceMode = 0U, origin = 0U, nsapi = 0U;
+        unsigned long long lastSeen = 0ULL;
+        const int fields = ::sscanf(line, "%u %u %u %u %u %u %llu", &llId, &ipAddress, &accessMode,
+            &convergenceMode, &origin, &nsapi, &lastSeen);
+        if (fields < 6)
+            continue;
+        if (llId == 0U || ipAddress == 0U)
+            continue;
+
+        IPBinding binding;
+        binding.link.llId = llId;
+        binding.ipAddress = ipAddress;
+        binding.accessMode = (DataAccessMode)accessMode;
+        binding.convergenceMode = (DataConvergenceMode)convergenceMode;
+        binding.origin = (DataBindingOrigin)origin;
+        binding.nsapi = (uint8_t)nsapi;
+        binding.hasNSAPI = true;
+        binding.authorized = true;
+        // a pre-48h state file has no timestamp; give existing bindings a fresh grace period
+        binding.lastSeen = (fields >= 7 && lastSeen != 0ULL) ? (uint64_t)lastSeen : now;
+
+        if (!m_bindingRegistry.upsert(binding)) {
+            LogWarning(LOG_P25, P25_PDU_STR ", failed to restore SNDCP binding, llId = %u, ipAddr = %s",
+                llId, __IP_FROM_UINT(ipAddress).c_str());
+            continue;
+        }
+
+        installSNDCPRoute(ipAddress);
+
+        // mark the context active so uplink downlink routing has a matching ctx
+        {
+            std::lock_guard<std::mutex> guard(m_sndcpContextLock);
+            SNDCPContext& ctx = m_sndcpContexts[llId];
+            ctx.active = true;
+            ctx.nsapi = (uint8_t)nsapi;
+        }
+        m_neighborCache.observe(llId, ipAddress);
+        m_dataLinkManager.setReady(llId, true);
+        restored++;
+    }
+    ::fclose(state);
+
+    if (restored > 0U) {
+        LogInfoEx(LOG_P25, P25_PDU_STR ", restored %u SNDCP IP binding(s) from %s", restored, SNDCP_BINDINGS_STATE_FILE);
+        // rewrite pre-48h state files with a timestamp so the idle period survives another restart
+        saveSNDCPBindings();
+    }
+}
+
+/* Reinstalls host routes for restored SNDCP bindings once the virtual tunnel exists. */
+
+void P25PacketData::restoreSNDCPRoutes()
+{
+    for (const IPBinding& binding : m_bindingRegistry.snapshot()) {
+        if (binding.link.llId == 0U || binding.ipAddress == 0U)
+            continue;
+        if (binding.convergenceMode != DataConvergenceMode::SNDCP)
+            continue;
+        installSNDCPRoute(binding.ipAddress);
+    }
 }

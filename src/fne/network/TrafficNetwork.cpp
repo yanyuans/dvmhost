@@ -221,6 +221,8 @@ TrafficNetwork::TrafficNetwork(HostFNE* host, const std::string& address, uint16
 
     m_globalAff = new fne_lookups::AffiliationLookup("GlobalAffiliations", nullptr, false);
 
+    loadPeerState();
+
     SpanningTree::s_maxUpdatesBeforeReparent = (uint8_t)host->m_maxMissedPings;
     m_treeRoot = new SpanningTree(peerId, peerId, nullptr);
     m_treeRoot->identity(identity);
@@ -998,6 +1000,8 @@ void TrafficNetwork::clock(uint32_t ms)
     }
 
     uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+    processPeerRestore(now);
 
     // expire any pending subscriber operations and remove retained results
     m_subscriberOperations.expire();
@@ -1788,13 +1792,9 @@ void TrafficNetwork::learnUnitRouteFromTraffic(uint32_t peerId, uint32_t srcId, 
 
     const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
-    // check the current unit route for the source ID; if it is not valid or the peer ID does not match,
-    // update the peer unit registration
-    const UnitRoute current = m_unitRouteRegistry.resolve(srcId, now);
-    if (!current.valid || current.peerId != peerId) {
-        updatePeerUnitRegistration(peerId, srcId, ssrc, false);
-    }
-
+    // Traffic learning only maintains the routing cache; it must never synthesize
+    // a subscriber registration or persisted state (voice-channel peers carry
+    // downstream traffic for already-registered units).
     m_unitRouteRegistry.update(srcId, peerId, ssrc, true, now);
 }
 
@@ -1900,6 +1900,312 @@ void TrafficNetwork::createPeerAffiliations(uint32_t peerId, std::string peerNam
         publishAggregatedAffiliations(aggregate);
         publishAggregatedUnitRegistrations(aggregateRegistrations);
     }
+}
+
+/* Loads persisted peer registrations and affiliations from disk. */
+
+void TrafficNetwork::loadPeerState()
+{
+    static const char* PEER_STATE_FILE = "/etc/dvm/peer_affiliations.state";
+    FILE* state = ::fopen(PEER_STATE_FILE, "rb");
+    if (state == nullptr)
+        return;
+
+    size_t loaded = 0U;
+    char line[256];
+    std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+    while (::fgets(line, sizeof(line), state) != nullptr) {
+        char kind = 0;
+        unsigned int peerId = 0U, srcId = 0U, value = 0U;
+        if (::sscanf(line, " %c %u %u %u", &kind, &peerId, &srcId, &value) != 4)
+            continue;
+        if (peerId == 0U || srcId == 0U)
+            continue;
+        if (kind == 'R')
+            m_knownPeerState[peerId].unitRegs[srcId] = value;
+        else if (kind == 'A')
+            m_knownPeerState[peerId].affiliations[srcId] = value;
+        else
+            continue;
+        loaded++;
+    }
+    ::fclose(state);
+
+    if (loaded > 0U)
+        LogInfoEx(LOG_MASTER, "Loaded %u persisted peer registration/affiliation state entries from %s", loaded, PEER_STATE_FILE);
+}
+
+/* Saves persisted peer registrations and affiliations to disk. */
+
+void TrafficNetwork::savePeerState()
+{
+    static const char* PEER_STATE_FILE = "/etc/dvm/peer_affiliations.state";
+    struct Row { uint32_t peerId; uint32_t srcId; uint32_t value; };
+    std::vector<Row> regs;
+    std::vector<Row> affs;
+    {
+        std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+        for (const auto& peer : m_knownPeerState) {
+            for (const auto& reg : peer.second.unitRegs)
+                regs.push_back({ peer.first, reg.first, reg.second });
+            for (const auto& aff : peer.second.affiliations)
+                affs.push_back({ peer.first, aff.first, aff.second });
+        }
+    }
+
+    std::string tmpPath = std::string(PEER_STATE_FILE) + ".tmp";
+    FILE* state = ::fopen(tmpPath.c_str(), "wb");
+    if (state == nullptr)
+        return;
+    for (const Row& row : regs)
+        ::fprintf(state, "R %u %u %u\n", row.peerId, row.srcId, row.value);
+    for (const Row& row : affs)
+        ::fprintf(state, "A %u %u %u\n", row.peerId, row.srcId, row.value);
+    ::fflush(state);
+    ::fclose(state);
+    ::rename(tmpPath.c_str(), PEER_STATE_FILE);
+}
+
+/* Restores persisted registrations and affiliations for a reconnecting peer. */
+
+void TrafficNetwork::restorePeerState(uint32_t peerId)
+{
+    if (peerId == 0U)
+        return;
+
+    PeerConnectionPtr connection = findPeer(peerId);
+    bool isVcPeer = connection != nullptr && connection->ccPeerId() != 0U;
+    if (!isVcPeer) {
+        m_ccPeerMap.shared_lock();
+        for (const auto& entry : m_ccPeerMap) {
+            if (std::find(entry.second.begin(), entry.second.end(), peerId) != entry.second.end()) {
+                isVcPeer = true;
+                break;
+            }
+        }
+        m_ccPeerMap.shared_unlock();
+    }
+    if (isVcPeer) {
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            removed = m_knownPeerState.erase(peerId) > 0U;
+        }
+        if (removed)
+            savePeerState();
+        return;
+    }
+
+    KnownPeerState known;
+    {
+        std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+        auto it = m_knownPeerState.find(peerId);
+        if (it == m_knownPeerState.end() || (it->second.unitRegs.empty() && it->second.affiliations.empty()))
+            return;
+        known = it->second;
+    }
+
+    std::unordered_map<uint32_t, uint32_t> aggregate;
+    std::vector<uint32_t> aggregateRegistrations;
+    bool restored = false;
+    {
+        std::lock_guard<std::mutex> updateLock(m_affiliationUpdateMutex);
+        std::shared_ptr<fne_lookups::AffiliationLookup> affiliations = getPeerAffiliations(peerId);
+        if (affiliations == nullptr)
+            return;
+
+        if (!known.unitRegs.empty()) {
+            affiliations->replaceUnitRegistrations(known.unitRegs);
+            std::vector<uint32_t> ids;
+            ids.reserve(known.unitRegs.size());
+            uint32_t ssrc = peerId;
+            for (const auto& entry : known.unitRegs) {
+                ids.push_back(entry.first);
+                if (entry.second != 0U)
+                    ssrc = entry.second;
+            }
+            const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            m_unitRouteRegistry.erasePeer(peerId);
+            for (const auto& entry : known.unitRegs)
+                m_unitRouteRegistry.update(entry.first, peerId, entry.second != 0U ? entry.second : ssrc, false, now);
+            restored = true;
+        }
+        if (!known.affiliations.empty()) {
+            affiliations->replaceGroupAffiliations(known.affiliations);
+            restored = true;
+        }
+
+        {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            std::vector<uint32_t>& queue = m_peerRestoreUnits[peerId];
+            auto addUnit = [&](uint32_t id) {
+                if (std::find(queue.begin(), queue.end(), id) == queue.end())
+                    queue.push_back(id);
+            };
+            for (const auto& entry : known.unitRegs)
+                addUnit(entry.first);
+            for (const auto& entry : known.affiliations)
+                addUnit(entry.first);
+            const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            m_peerRestoreDue[peerId] = now + 1500U;
+        }
+
+        aggregate = buildAggregatedAffiliations();
+        aggregateRegistrations = buildAggregatedUnitRegistrations();
+    }
+
+    if (restored) {
+        publishAggregatedAffiliations(aggregate);
+        publishAggregatedUnitRegistrations(aggregateRegistrations);
+        LogInfoEx(LOG_MASTER, "Restored persisted state for peer %u, units = %u, affiliations = %u",
+            peerId, (uint32_t)known.unitRegs.size(), (uint32_t)known.affiliations.size());
+    }
+}
+
+/* Sends throttled registration/affiliation refresh commands after a peer reconnect. */
+
+void TrafficNetwork::processPeerRestore(uint64_t now)
+{
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> due;
+    {
+        std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+        for (auto it = m_peerRestoreDue.begin(); it != m_peerRestoreDue.end();) {
+            if (it->second <= now) {
+                uint32_t peerId = it->first;
+                auto unitIt = m_peerRestoreUnits.find(peerId);
+                if (unitIt != m_peerRestoreUnits.end() && !unitIt->second.empty()) {
+                    due.emplace_back(peerId, unitIt->second);
+                    m_peerRestoreUnits.erase(unitIt);
+                }
+                it = m_peerRestoreDue.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (const auto& item : due) {
+        PeerConnectionPtr connection = findPeer(item.first);
+        if (connection == nullptr || !connection->connected())
+            continue;
+        if (m_tagP25 == nullptr)
+            continue;
+        for (uint32_t srcId : item.second) {
+            m_tagP25->write_TSDU_U_Reg_Cmd(item.first, srcId);
+            m_tagP25->write_TSDU_Grp_Aff_Q(item.first, srcId);
+        }
+        LogInfoEx(LOG_MASTER, "Queued persisted unit refresh commands for peer %u, units = %u",
+            item.first, (uint32_t)item.second.size());
+    }
+}
+
+/* Clears all registration, affiliation, grant, route and packet-data state for a unit. */
+
+bool TrafficNetwork::forceOfflineUnit(uint32_t srcId, uint32_t peerId)
+{
+    (void)peerId;
+    if (srcId == 0U)
+        return false;
+
+    bool released = false;
+    std::unordered_map<uint32_t, uint32_t> aggregate;
+    std::vector<uint32_t> aggregateRegistrations;
+    {
+        std::lock_guard<std::mutex> updateLock(m_affiliationUpdateMutex);
+        for (const auto& peer : peerAffiliationsSnapshot()) {
+            if (peer.second != nullptr) {
+                if (peer.second->unitDereg(srcId, false, true))
+                    released = true;
+                if (peer.second->groupUnaff(srcId))
+                    released = true;
+                const std::unordered_map<uint32_t, uint32_t> grants = peer.second->grantTable();
+                for (const auto& grant : grants) {
+                    if (grant.first == srcId || peer.second->getGrantedSrcId(grant.first) == srcId) {
+                        if (peer.second->releaseGrant(grant.first, false))
+                            released = true;
+                    }
+                }
+            }
+            if (m_unitRouteRegistry.erase(srcId, peer.first))
+                released = true;
+        }
+
+        const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const UnitRoute route = m_unitRouteRegistry.resolve(srcId, now);
+        if (route.valid && m_unitRouteRegistry.erase(srcId, route.peerId))
+            released = true;
+
+        if (m_globalAff != nullptr) {
+            const std::unordered_map<uint32_t, uint32_t> grants = m_globalAff->grantTable();
+            for (const auto& grant : grants) {
+                if (grant.first == srcId || m_globalAff->getGrantedSrcId(grant.first) == srcId) {
+                    if (m_globalAff->releaseGrant(grant.first, false))
+                        released = true;
+                }
+            }
+            if (m_globalAff->unitDereg(srcId, false, true))
+                released = true;
+            if (m_globalAff->groupUnaff(srcId))
+                released = true;
+        }
+
+        {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            for (auto& state : m_knownPeerState) {
+                if (state.second.unitRegs.erase(srcId) > 0U)
+                    released = true;
+                if (state.second.affiliations.erase(srcId) > 0U)
+                    released = true;
+            }
+            for (auto& restore : m_peerRestoreUnits) {
+                auto& units = restore.second;
+                const size_t oldSize = units.size();
+                units.erase(std::remove(units.begin(), units.end(), srcId), units.end());
+                if (units.size() != oldSize)
+                    released = true;
+            }
+        }
+
+        aggregate = buildAggregatedAffiliations();
+        aggregateRegistrations = buildAggregatedUnitRegistrations();
+    }
+
+    savePeerState();
+    publishAggregatedAffiliations(aggregate);
+    publishAggregatedUnitRegistrations(aggregateRegistrations);
+
+    if (m_tagP25 != nullptr) {
+        packetdata::P25PacketData* packetData = m_tagP25->packetData();
+        if (packetData != nullptr) {
+            packetData->releaseSubscriber(srcId);
+            released = true;
+        }
+    }
+
+    LogInfoEx(LOG_MASTER, "Unit %u forced offline, state released = %s", srcId, released ? "true" : "false");
+    return released;
+}
+
+/* Finds a connected control-channel peer for fallback paging. */
+
+uint32_t TrafficNetwork::findControlChannelPeer()
+{
+    std::vector<uint32_t> candidates;
+    m_ccPeerMap.shared_lock();
+    for (const auto& entry : m_ccPeerMap)
+        candidates.push_back(entry.first);
+    m_ccPeerMap.shared_unlock();
+
+    for (uint32_t peerId : candidates) {
+        PeerConnectionPtr connection = findPeer(peerId);
+        if (connection != nullptr && connection->connected() &&
+            connection->peerClass() == PEER_CONN_CLASS_STANDARD && !connection->isConventional())
+            return peerId;
+    }
+    return 0U;
 }
 
 /* Helper to erase the peer from the peers affiliations list. */

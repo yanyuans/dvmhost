@@ -10,9 +10,24 @@
 #include "fne/Defines.h"
 #include "common/Log.h"
 #include "network/MetadataNetwork.h"
+#include "network/callhandler/TagP25Data.h"
+#include "network/callhandler/packetdata/P25PacketData.h"
 #include "HostFNE.h"
 
+#include <algorithm>
+
 using namespace network;
+
+/* Returns whether a peer is allowed to persist registration and affiliation state. */
+bool TrafficNetwork::isPersistentPeer(uint32_t peerId)
+{
+    if (peerId == 0U)
+        return false;
+    PeerConnectionPtr connection = findPeer(peerId);
+    if (connection != nullptr && connection->ccPeerId() != 0U)
+        return false;
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 //  Public Class Members
@@ -38,10 +53,16 @@ bool TrafficNetwork::updatePeerAffiliation(uint32_t peerId, uint32_t srcId, uint
 
         affiliations->groupUnaff(srcId);
         affiliations->groupAff(srcId, dstId);
+        if (isPersistentPeer(peerId)) {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            m_knownPeerState[peerId].affiliations[srcId] = dstId;
+        }
 
         aggregate = buildAggregatedAffiliations();
     }
 
+    if (isPersistentPeer(peerId))
+        savePeerState();
     publishAggregatedAffiliations(aggregate);
     return true;
 }
@@ -60,10 +81,18 @@ bool TrafficNetwork::removePeerAffiliation(uint32_t peerId, uint32_t srcId)
             return false;
 
         affiliations->groupUnaff(srcId);
+        if (isPersistentPeer(peerId)) {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            auto stateIt = m_knownPeerState.find(peerId);
+            if (stateIt != m_knownPeerState.end())
+                stateIt->second.affiliations.erase(srcId);
+        }
 
         aggregate = buildAggregatedAffiliations();
     }
 
+    if (isPersistentPeer(peerId))
+        savePeerState();
     publishAggregatedAffiliations(aggregate);
     return true;
 }
@@ -82,10 +111,16 @@ bool TrafficNetwork::replacePeerAffiliations(uint32_t peerId, const std::unorder
             return false;
 
         peerAffiliations->replaceGroupAffiliations(affiliations);
+        if (isPersistentPeer(peerId)) {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            m_knownPeerState[peerId].affiliations = affiliations;
+        }
 
         aggregate = buildAggregatedAffiliations();
     }
 
+    if (isPersistentPeer(peerId))
+        savePeerState();
     publishAggregatedAffiliations(aggregate);
     return true;
 }
@@ -154,17 +189,23 @@ bool TrafficNetwork::updatePeerUnitRegistration(uint32_t peerId, uint32_t srcId,
 
         const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         m_unitRouteRegistry.update(srcId, peerId, ssrc, false, now);
+        if (isPersistentPeer(peerId)) {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            m_knownPeerState[peerId].unitRegs[srcId] = ssrc;
+        }
 
         aggregate = buildAggregatedUnitRegistrations();
     }
 
+    if (isPersistentPeer(peerId))
+        savePeerState();
     publishAggregatedUnitRegistrations(aggregate);
     return true;
 }
 
 /* Removes one peer unit registration and publishes the aggregate upstream. */
 
-bool TrafficNetwork::removePeerUnitRegistration(uint32_t peerId, uint32_t srcId, bool log)
+bool TrafficNetwork::removePeerUnitRegistration(uint32_t peerId, uint32_t srcId, bool log, bool releaseData)
 {
     std::vector<uint32_t> aggregate;
     std::unordered_map<uint32_t, uint32_t> aggregateAffiliations;
@@ -177,15 +218,41 @@ bool TrafficNetwork::removePeerUnitRegistration(uint32_t peerId, uint32_t srcId,
             return false;
 
         registrations->unitDereg(srcId, false, log);
-
         m_unitRouteRegistry.erase(srcId, peerId);
+
+        if (releaseData) {
+            const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const UnitRoute route = m_unitRouteRegistry.resolve(srcId, now);
+            if (route.valid)
+                m_unitRouteRegistry.erase(srcId, route.peerId);
+            for (const auto& peer : peerAffiliationsSnapshot()) {
+                if (peer.second != nullptr)
+                    peer.second->groupUnaff(srcId);
+            }
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            for (auto& state : m_knownPeerState) {
+                state.second.unitRegs.erase(srcId);
+                state.second.affiliations.erase(srcId);
+            }
+            for (auto& restore : m_peerRestoreUnits) {
+                restore.second.erase(std::remove(restore.second.begin(), restore.second.end(), srcId), restore.second.end());
+            }
+        }
 
         aggregate = buildAggregatedUnitRegistrations();
         aggregateAffiliations = buildAggregatedAffiliations();
     }
 
+    savePeerState();
     publishAggregatedUnitRegistrations(aggregate);
     publishAggregatedAffiliations(aggregateAffiliations);
+
+    if (releaseData && m_tagP25 != nullptr) {
+        callhandler::packetdata::P25PacketData* packetData = m_tagP25->packetData();
+        if (packetData != nullptr)
+            packetData->releaseSubscriber(srcId);
+    }
     return true;
 }
 
@@ -212,10 +279,16 @@ bool TrafficNetwork::replacePeerUnitRegistrations(uint32_t peerId, const std::ve
 
         const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         m_unitRouteRegistry.replacePeer(peerId, registrations, ssrc, now);
+        if (isPersistentPeer(peerId)) {
+            std::lock_guard<std::mutex> stateLock(m_knownPeerStateMutex);
+            m_knownPeerState[peerId].unitRegs = registrationOrigins;
+        }
 
         aggregate = buildAggregatedUnitRegistrations();
     }
 
+    if (isPersistentPeer(peerId))
+        savePeerState();
     publishAggregatedUnitRegistrations(aggregate);
     return true;
 }
@@ -281,7 +354,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
     switch (req->fneHeader.getSubFunction()) {
     case NET_SUBFUNC::ANNC_SUBFUNC_GRP_AFFIL:           // Announce Group Affiliation
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
                 std::shared_ptr<fne_lookups::AffiliationLookup> aff = network->getPeerAffiliations(peerId);
@@ -325,7 +398,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
 
     case NET_SUBFUNC::ANNC_SUBFUNC_UNIT_REG:            // Announce Unit Registration
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
                 std::shared_ptr<fne_lookups::AffiliationLookup> aff = network->getPeerAffiliations(peerId);
@@ -367,7 +440,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
         break;
     case NET_SUBFUNC::ANNC_SUBFUNC_UNIT_DEREG:          // Announce Unit Deregistration
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
                 std::shared_ptr<fne_lookups::AffiliationLookup> aff = network->getPeerAffiliations(peerId);
@@ -384,7 +457,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
 
                         // update unit deregistration only for non-replica peers
                         if (!connection->isReplica())
-                            network->removePeerUnitRegistration(peerId, srcId);
+                            network->removePeerUnitRegistration(peerId, srcId, true, true);
 
                         // propagate the unit deregistration to enabled replica peers
                         for (auto& peer : network->m_host->m_peerNetworks) {
@@ -410,7 +483,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
 
     case NET_SUBFUNC::ANNC_SUBFUNC_GRP_UNAFFIL:         // Announce Group Affiliation Removal
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
                 std::shared_ptr<fne_lookups::AffiliationLookup> aff = network->getPeerAffiliations(peerId);
@@ -440,7 +513,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
 
     case NET_SUBFUNC::ANNC_SUBFUNC_AFFILS:              // Announce Update All Affiliations
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
 
@@ -497,7 +570,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
 
     case NET_SUBFUNC::ANNC_SUBFUNC_UNIT_REGS:           // Announce Update All Unit Registrations
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
 
@@ -552,7 +625,7 @@ void MetadataNetwork::PacketHandler::announce(TrafficNetwork* network, MetadataN
 
     case NET_SUBFUNC::ANNC_SUBFUNC_SITE_VC:             // Announce Site VCs
         {
-            TrafficNetwork::PeerConnectionPtr connection = network->findPeer(peerId);
+            auto connection = network->findPeer(peerId);
             if (peerId > 0 && connection != nullptr) {
                 std::string ip = udp::Socket::address(req->address);
 

@@ -730,9 +730,11 @@ bool Control::processFrame(uint8_t* data, uint32_t len)
     }
 
     if (m_rfState == RS_RF_AUDIO || m_rfState == RS_RF_DATA) {
-        // keep the loss watchdog alive from every inbound RF frame so an
-        // abrupt stream loss without a TDU can still release the call promptly
-        m_rfLossWatchdog.start();
+        // if RF TG hang is disabled, keep the loss watchdog alive from inbound
+        // RF frames so abrupt stream loss can still recover state.
+        if (m_rfTGHang.getTimeout() == 0U || m_rfLossWatchdog.isRunning()) {
+            m_rfLossWatchdog.start();
+        }
     }
 
     if (!sync && m_rfState == RS_RF_LISTENING) {
@@ -865,15 +867,12 @@ bool Control::processFrame(uint8_t* data, uint32_t len)
 
 /* Get the frame data length for the next frame in the data ring buffer. */
 
-uint32_t Control::peekFrameLength(bool* imm)
+uint32_t Control::peekFrameLength()
 {
     std::lock_guard<std::mutex> lock(s_queueLock);
 
-    if (m_txQueue.isEmpty() && m_txImmQueue.isEmpty()) {
-        if (imm != nullptr)
-            *imm = false;
+    if (m_txQueue.isEmpty() && m_txImmQueue.isEmpty())
         return 0U;
-    }
 
     uint8_t length[2U];
     ::memset(length, 0x00U, 2U);
@@ -882,14 +881,10 @@ uint32_t Control::peekFrameLength(bool* imm)
 
     // tx immediate queue takes priority
     if (!m_txImmQueue.isEmpty()) {
-        if (imm != nullptr)
-            *imm = true;
         m_txImmQueue.peek(length, 2U);
         len = (length[0U] << 8) + length[1U];
     }
     else {
-        if (imm != nullptr)
-            *imm = false;
         m_txQueue.peek(length, 2U);
         len = (length[0U] << 8) + length[1U];
     }
@@ -1064,7 +1059,6 @@ void Control::clock()
 
         if (m_rfTGHang.hasExpired()) {
             m_rfTGHang.stop();
-            const uint32_t hangDstId = m_rfLastDstId;
             if (m_verbose) {
                 LogInfoEx(LOG_RF, "talkgroup hang has expired, lastDstId = %u", m_rfLastDstId);
             }
@@ -1072,9 +1066,8 @@ void Control::clock()
             m_rfLastSrcId = 0U;
 
             // message-trunked U2U and telephone interconnect permits are held
-            // for the whole call and only cleared by the control channel;
-            // don't let a previous call's hang timer clear a newer permit
-            if (!m_authoritative && m_permittedDstId != 0U && m_permittedDstId == hangDstId && !m_permittedTelInt && !m_permittedU2U) {
+            // for the whole call and only cleared by the control channel
+            if (!m_authoritative && m_permittedDstId != 0U && !m_permittedTelInt && !m_permittedU2U) {
                 m_permittedDstId = 0U;
             }
 
@@ -1412,12 +1405,6 @@ void Control::permittedTG(uint32_t dstId, bool dataPermit, bool telInt, uint32_t
         m_voice->resetNet();
         m_data->resetReceivedBlocks();
         m_netState = RS_NET_IDLE;
-    }
-
-    // a fresh permit starts a new call; cancel any stale talkgroup hang timer
-    // from a previous call so it cannot expire and clear the new permit
-    if (dstId != 0U) {
-        m_rfTGHang.stop();
     }
 
     m_permittedDstId = dstId;

@@ -143,6 +143,22 @@ bool ConventionalDataService::installStatic(uint32_t llId, uint32_t ipAddress,
     return true;
 }
 
+/* Removes registration, binding and link state for the specified logical link identifier. */
+
+bool ConventionalDataService::eraseRegistration(uint32_t llId)
+{
+    bool changed = false;
+    if (m_bindings.erase(llId))
+        changed = true;
+    if (m_links.hasState(llId)) {
+        m_links.erase(llId);
+        changed = true;
+    }
+    if (m_registrations.erase(llId) > 0U)
+        changed = true;
+    return changed;
+}
+
 /* Expires registrations that have passed their expiration time. */
 
 void ConventionalDataService::expire(uint64_t nowMs)

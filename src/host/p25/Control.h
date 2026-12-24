@@ -173,7 +173,7 @@ namespace p25
          * @brief Get the frame data length for the next frame in the data ring buffer.
          * @returns uint32_t Length of frame data retrieved.
          */
-        uint32_t peekFrameLength(bool* imm = nullptr);
+        uint32_t peekFrameLength();
         /**
          * @brief Helper to determine whether or not the internal frame queue is full.
          * @returns bool True if frame queue is full, otherwise false.

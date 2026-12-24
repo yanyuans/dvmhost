@@ -37,6 +37,18 @@ bool DataBindingRegistry::erase(uint32_t llId)
     return m_bindings.erase(llId) > 0U;
 }
 
+/* Updates the last seen timestamp of an IP binding. */
+
+bool DataBindingRegistry::touch(uint32_t llId, uint64_t lastSeen)
+{
+    auto it = m_bindings.find(llId);
+    if (it == m_bindings.end())
+        return false;
+
+    it->second.lastSeen = lastSeen;
+    return true;
+}
+
 /* Clears all IP bindings from the registry. */
 
 void DataBindingRegistry::clear()
@@ -61,6 +73,17 @@ const IPBinding* DataBindingRegistry::findByIPAddress(uint32_t ipAddress) const
             return &entry.second;
     }
     return nullptr;
+}
+
+/* Returns a copy of every IP binding in the registry. */
+
+std::vector<IPBinding> DataBindingRegistry::snapshot() const
+{
+    std::vector<IPBinding> bindings;
+    bindings.reserve(m_bindings.size());
+    for (const auto& entry : m_bindings)
+        bindings.push_back(entry.second);
+    return bindings;
 }
 
 // ---------------------------------------------------------------------------

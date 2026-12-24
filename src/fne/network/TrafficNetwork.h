@@ -465,6 +465,18 @@ namespace network
         mutable std::mutex m_peerAffiliationsMutex;
         mutable std::mutex m_affiliationUpdateMutex;
         UnitRouteRegistry m_unitRouteRegistry;
+        struct KnownPeerState {
+            std::unordered_map<uint32_t, uint32_t> unitRegs;
+            std::unordered_map<uint32_t, uint32_t> affiliations;
+        };
+        std::unordered_map<uint32_t, KnownPeerState> m_knownPeerState;
+        mutable std::mutex m_knownPeerStateMutex;
+        std::unordered_map<uint32_t, uint64_t> m_peerRestoreDue;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> m_peerRestoreUnits;
+        void loadPeerState();
+        void savePeerState();
+        void processPeerRestore(uint64_t now);
+        bool isPersistentPeer(uint32_t peerId);
         SubscriberOperationStore m_subscriberOperations;
         std::unordered_map<uint32_t, SubscriberOperationProxyPending> m_subscriberOperationProxyPending;
         std::mutex m_subscriberOperationProxyMutex;
@@ -1391,7 +1403,7 @@ namespace network
          * @param log Flag indicating whether the deregistration should be logged.
          * @returns bool True, if the peer affiliation lookup exists, otherwise false.
          */
-        bool removePeerUnitRegistration(uint32_t peerId, uint32_t srcId, bool log = true);
+        bool removePeerUnitRegistration(uint32_t peerId, uint32_t srcId, bool log = true, bool releaseData = false);
         /**
          * @brief Replaces one peer's unit registrations and publishes the aggregate upstream.
          * @param peerId Peer ID.
@@ -1400,6 +1412,23 @@ namespace network
          * @returns bool True, if the peer affiliation lookup exists, otherwise false.
          */
         bool replacePeerUnitRegistrations(uint32_t peerId, const std::vector<uint32_t>& registrations, uint32_t ssrc);
+        /**
+         * @brief Restores persisted registrations and affiliations for a reconnecting peer.
+         * @param peerId Peer ID.
+         */
+        void restorePeerState(uint32_t peerId);
+        /**
+         * @brief Clears all registration, affiliation, grant, route and packet-data state for a unit.
+         * @param srcId Source Radio ID.
+         * @param peerId Optional peer ID that requested the operation.
+         * @returns bool True if any state was released, otherwise false.
+         */
+        bool forceOfflineUnit(uint32_t srcId, uint32_t peerId = 0U);
+        /**
+         * @brief Finds a connected control-channel peer for fallback paging.
+         * @returns uint32_t Peer ID, or zero when none is connected.
+         */
+        uint32_t findControlChannelPeer();
         /**
          * @brief Rebuilds the aggregate downstream unit registration snapshot.
          * @note The caller must hold m_affiliationUpdateMutex.

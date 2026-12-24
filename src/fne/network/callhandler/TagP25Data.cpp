@@ -118,8 +118,45 @@ bool TagP25Data::processFrame(const uint8_t* data, uint32_t len, uint32_t peerId
     // a control channel relays the SNDCP data channel grants it issues, so packet data
     // knows the SU is on a data channel; these are never repeated to other peers
     if (duid == DUID::TSDU && lco == TSBKO::OSP_SNDCP_CH_GNT && MFId == MFG_STANDARD) {
-        if (!fromUpstream && !m_network->m_disablePacketData)
-            m_packetData->processSNDCPChannelGrant(peerId, srcId);
+        if (!fromUpstream && !m_network->m_disablePacketData) {
+            uint32_t dataChannelNo = 0U;
+            uint8_t frameLength = buffer[23U];
+            // the TSBK FEC occupies bits 114-318 of the TSDU body
+            if (frameLength >= 40U && frameLength <= P25_TSDU_FRAME_LENGTH_BYTES &&
+                len >= 24U + frameLength) {
+                DECLARE_UINT8_ARRAY(tsdu, frameLength);
+                ::memcpy(tsdu, buffer + 24U, frameLength);
+
+                std::unique_ptr<lc::TSBK> tsbk = lc::tsbk::TSBKFactory::createTSBK(tsdu);
+                if (tsbk != nullptr && tsbk->getLCO() == TSBKO::OSP_SNDCP_CH_GNT) {
+                    lc::tsbk::OSP_SNDCP_CH_GNT* grant = static_cast<lc::tsbk::OSP_SNDCP_CH_GNT*>(tsbk.get());
+                    dataChannelNo = grant->getDataChnNo();
+                }
+            }
+
+            m_packetData->processSNDCPChannelGrant(peerId, srcId, (uint16_t)(dataChannelNo & 0xFFFU));
+        }
+        return true;
+    }
+
+    // a subscriber leaving the SNDCP data channel sends a cancel service request for the
+    // data channel service; packet data must stop assuming it is still on the traffic channel
+    if (duid == DUID::TSDU && lco == TSBKO::ISP_CAN_SRV_REQ && MFId == MFG_STANDARD) {
+        if (!fromUpstream && !m_network->m_disablePacketData) {
+            uint8_t frameLength = buffer[23U];
+            if (frameLength >= 40U && frameLength <= P25_TSDU_FRAME_LENGTH_BYTES &&
+                len >= 24U + frameLength) {
+                DECLARE_UINT8_ARRAY(tsdu, frameLength);
+                ::memcpy(tsdu, buffer + 24U, frameLength);
+
+                std::unique_ptr<lc::TSBK> tsbk = lc::tsbk::TSBKFactory::createTSBK(tsdu);
+                if (tsbk != nullptr && tsbk->getLCO() == TSBKO::ISP_CAN_SRV_REQ &&
+                    tsbk->getService() == TSBKO::ISP_SNDCP_CH_REQ) {
+                    const uint32_t unitId = tsbk->getSrcId() != 0U ? tsbk->getSrcId() : srcId;
+                    m_packetData->processSNDCPChannelRelease(unitId);
+                }
+            }
+        }
         return true;
     }
 

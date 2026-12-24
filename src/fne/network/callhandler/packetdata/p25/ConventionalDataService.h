@@ -183,6 +183,12 @@ namespace network
                      */
                     bool installStatic(uint32_t llId, uint32_t ipAddress, bool authorized = true);
                     /**
+                     * @brief Removes registration, binding and link state for the specified logical link identifier.
+                     * @param llId The logical link identifier.
+                     * @return True if any state was removed; otherwise, false.
+                     */
+                    bool eraseRegistration(uint32_t llId);
+                    /**
                      * @brief Expires registrations that have passed their expiration time.
                      * @param nowMs The current time in milliseconds.
                      */
