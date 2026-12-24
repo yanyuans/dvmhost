@@ -1281,7 +1281,8 @@ TEST_CASE("DMR FNE grant responses are rebuilt with local channel assignments",
         DMRHostHarness harness(false, true);
         harness.network()->activateForTest();
         harness.m_tidLookup.addEntry(admissionRule(DESTINATION_ID, 2U, { SOURCE_ID }));
-        HostTestHooks::dmrEnableTier3(*harness.m_control, 0U, 1U, true);
+        // Leave the channel pool empty but give the TSCC a valid channel number.
+        HostTestHooks::dmrEnableTier3(*harness.m_control, CHANNEL_NO, 1U, true);
         dmr::Slot* tscc = HostTestHooks::dmrSlot1(*harness.m_control);
         HostTestHooks::dmrProcessNetworkGrant(*tscc, SOURCE_ID, DESTINATION_ID, true);
 

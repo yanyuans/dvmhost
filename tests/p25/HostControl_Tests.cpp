@@ -320,9 +320,12 @@ public:
      */
     int write(const uint8_t* buffer, uint32_t length) override 
     { 
-        (void)buffer; 
-        return static_cast<int>(length); 
+        if (length >= 4U)
+            lastCommand = buffer[buffer[0U] == modem::DVM_SHORT_FRAME_START ? 2U : 3U];
+        return static_cast<int>(length);
     }
+
+    uint8_t lastCommand = 0U;
     
     /**
      * @brief Closes the modem port.
@@ -2639,6 +2642,36 @@ TEST_CASE("P25 response data block is copied from behind the response header", "
     // a response whose data block has not been received yet must not be forwarded as one
     CHECK_FALSE(HostTestHooks::p25ResponseDataBlock(rfPDU.data(), completeBits - 1U, block));
     CHECK_FALSE(HostTestHooks::p25ResponseDataBlock(rfPDU.data(), P25_PREAMBLE_LENGTH_BITS + P25_PDU_FEC_LENGTH_BITS, block));
+}
+
+TEST_CASE("P25 serial priority respects the configured modem FIFO", "[p25][host][queue][fifo]")
+{
+    auto* port = new P25TestModemPort();
+    modem::Modem device(port, false, false, false, false, false, false,
+        0U, 0U, 0U, 1024U, 4096U, 1024U, true, true, false, false, false, false);
+    device.setModeParams(false, true, false);
+    HostTestHooks::modemSetProtocolVersion(device, 4U);
+
+    for (const uint32_t length : {251U, 252U}) {
+        CAPTURE(length);
+        std::vector<uint8_t> frame(length, 0U);
+        frame[0U] = modem::TAG_DATA;
+        port->lastCommand = 0U;
+        HostTestHooks::modemSetP25Space(device, length - 1U);
+        CHECK(device.writeP25Frame(frame.data(), length, true) == modem::P25_IMMEDIATE_FIFO);
+        CHECK(port->lastCommand == (modem::P25_IMMEDIATE_FIFO ? 0x3AU : 0U));
+        CHECK(device.getP25Space() == length - 1U);
+
+        HostTestHooks::modemSetP25Space(device, length);
+        REQUIRE(device.writeP25Frame(frame.data(), length, true));
+        CHECK(port->lastCommand == (modem::P25_IMMEDIATE_FIFO ? 0x3AU : 0x31U));
+        CHECK(device.getP25Space() == (modem::P25_IMMEDIATE_FIFO ? length : 0U));
+
+        HostTestHooks::modemSetP25Space(device, length);
+        REQUIRE(device.writeP25Frame(frame.data(), length, false));
+        CHECK(port->lastCommand == 0x31U);
+        CHECK(device.getP25Space() == 0U);
+    }
 }
 
 TEST_CASE("P25 frame types wait for their complete variable-length modem space", "[p25][host][control][queue][pacing]")

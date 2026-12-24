@@ -15,8 +15,6 @@
 
 using namespace edac;
 
-const uint32_t TRELLIS_34_LOCAL_MAX_PATHS = 2048U;
-
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -78,9 +76,8 @@ bool Trellis::decode34(const uint8_t* data, uint8_t* payload, bool skipSymbols)
     int8_t dibits[98U];
     deinterleave(data, dibits, skipSymbols);
 
-    uint32_t metric = 0U;
     bool truncated = false;
-    return viterbi34(dibits, payload, &metric, 1U, truncated) == 1U;
+    return viterbi34(dibits, payload, true, 1U, truncated) == 1U;
 }
 
 /* Decodes 3/4 rate Trellis and returns a bounded list of best candidates. */
@@ -92,18 +89,29 @@ uint32_t Trellis::decode34List(const uint8_t* data, uint8_t* payloads, uint32_t 
     assert(payloads != nullptr);
 
     truncated = false;
-    if (maxPaths == 0U || maxPaths > TRELLIS_34_LOCAL_MAX_PATHS)
+    if (maxPaths == 0U || maxPaths > TRELLIS_34_MAX_LIST_PATHS)
         return 0U;
 
     int8_t dibits[98U];
     deinterleave(data, dibits, skipSymbols);
 
-    uint32_t metrics[TRELLIS_34_LOCAL_MAX_PATHS];
-    uint32_t count = viterbi34(dibits, payloads, metrics, maxPaths, truncated);
+    return viterbi34(dibits, payloads, true, maxPaths, truncated);
+}
 
-    // return all best candidate paths so the caller's CRC-9 check can select
-    // a codeword that differs from the maximum-likelihood path under noise
-    return count;
+/* Retain non-tied candidates only for callers with independent serial validation. */
+
+uint32_t Trellis::decode34Ranked(const uint8_t* data, uint8_t* payloads, uint32_t maxPaths, bool& truncated)
+{
+    assert(data != nullptr);
+    assert(payloads != nullptr);
+
+    truncated = false;
+    if (maxPaths == 0U || maxPaths > TRELLIS_34_MAX_RANKED_PATHS)
+        return 0U;
+
+    int8_t dibits[98U];
+    deinterleave(data, dibits);
+    return viterbi34(dibits, payloads, false, maxPaths, truncated);
 }
 
 /* Encodes 3/4 rate Trellis. */
@@ -443,13 +451,12 @@ void Trellis::dibitsToBits(const uint8_t* dibits, uint8_t* payload) const
 
 /* Runs a bounded list Viterbi decode of the 3/4 rate Trellis. */
 
-uint32_t Trellis::viterbi34(const int8_t* dibits, uint8_t* payloads, uint32_t* metrics, uint32_t maxPaths,
+uint32_t Trellis::viterbi34(const int8_t* dibits, uint8_t* payloads, bool bestOnly, uint32_t maxPaths,
     bool& truncated) const
 {
     assert(dibits != nullptr);
     assert(payloads != nullptr);
-    assert(metrics != nullptr);
-    assert(maxPaths >= 1U && maxPaths <= TRELLIS_34_LOCAL_MAX_PATHS);
+    assert(maxPaths >= 1U && maxPaths <= TRELLIS_34_MAX_RANKED_PATHS);
 
     // keep the best maxPaths survivors per state, ordered by metric
     struct Survivor {
@@ -549,8 +556,10 @@ uint32_t Trellis::viterbi34(const int8_t* dibits, uint8_t* payloads, uint32_t* m
         uint8_t state = 0U;
         uint32_t rank = path;
 
-        metrics[path] = T(TRELLIS_STEPS - 1U, 0U, path).metric;
-        if (metrics[path] == bestMetric && T(TRELLIS_STEPS - 1U, 0U, path).truncated)
+        const Survivor& finalPath = T(TRELLIS_STEPS - 1U, 0U, path);
+        if (bestOnly && finalPath.metric != bestMetric)
+            return path;
+        if (finalPath.metric == bestMetric && finalPath.truncated)
             truncated = true;
 
         for (int32_t i = (int32_t)TRELLIS_STEPS - 1; i >= 0; i--) {

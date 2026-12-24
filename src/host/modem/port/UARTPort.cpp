@@ -469,10 +469,12 @@ bool UARTPort::setTermios()
         ::cfsetospeed(&termios, B230400);
         ::cfsetispeed(&termios, B230400);
         break;
+#if defined(B460800)
     case SERIAL_460800:
         ::cfsetospeed(&termios, B460800);
         ::cfsetispeed(&termios, B460800);
         break;
+#endif
     default:
         ::LogError(LOG_HOST, "Unsupported serial port speed - %u", m_speed);
         ::close(m_fd);

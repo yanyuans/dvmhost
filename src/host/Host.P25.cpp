@@ -256,9 +256,9 @@ void* Host::threadP25Writer(void* arg)
                         }
 
                         if (nextLen > 0U) {
-                            // immediate frames use the modem's priority FIFO and must
-                            // not wait on normal P25 FIFO space (status lags up to 125 ms)
-                            bool ret = nextImm ? true : host->m_modem->hasP25Space(nextLen);
+                            // Keep host priority, but wait for space before dequeuing on
+                            // firmware that has only the standard P25 FIFO.
+                            bool ret = (nextImm && modem::P25_IMMEDIATE_FIFO) || host->m_modem->hasP25Space(nextLen);
 
                             // are we connected to a V.24 device? if so, always force
                             // allow the write, V.24 modem status space can lag at call start; do not block

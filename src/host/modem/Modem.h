@@ -103,6 +103,14 @@ namespace modem
      * @{
      */
 
+    // A separate FIFO requires an explicit firmware extension. The modem
+    // protocol version alone does not advertise support for command 0x3A.
+#if defined(ENABLE_P25_IMMEDIATE_FIFO)
+    constexpr bool P25_IMMEDIATE_FIFO = true;
+#else
+    constexpr bool P25_IMMEDIATE_FIFO = false;
+#endif
+
     /**
      * @brief Modem response types.
      */

@@ -453,3 +453,19 @@ TEST_CASE("Trellis 3/4 rate bounded list validates limits and ordering", "[edac]
     }
     REQUIRE(foundTruncation);
 }
+
+TEST_CASE("Ranked Trellis search enforces its separate bound and preserves rank zero", "[edac][trellis]") {
+    Trellis trellis;
+    uint8_t input[25U] = { 0x2CU, 0x73U, 0xF0U, 0xE4U };
+    uint8_t first[TRELLIS_34_PAYLOAD_LENGTH_BYTES] = {};
+    uint8_t ranked[2U * TRELLIS_34_PAYLOAD_LENGTH_BYTES] = {};
+    bool truncated = true;
+    REQUIRE(trellis.decode34Ranked(input, ranked, 0U, truncated) == 0U);
+    REQUIRE_FALSE(truncated);
+    REQUIRE(trellis.decode34Ranked(input, ranked, TRELLIS_34_MAX_RANKED_PATHS + 1U, truncated) == 0U);
+    REQUIRE_FALSE(truncated);
+    REQUIRE(trellis.decode34(input, first));
+    REQUIRE(trellis.decode34Ranked(input, ranked, 2U, truncated) == 2U);
+    REQUIRE(::memcmp(ranked, first, sizeof(first)) == 0);
+    REQUIRE(::memcmp(ranked, ranked + sizeof(first), sizeof(first)) != 0);
+}

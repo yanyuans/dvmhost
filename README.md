@@ -482,9 +482,8 @@ This fork is based on DVMProject/dvmhost R06A01 with local P25 trunking and PTBS
 
 - `src/host/modem/Modem.h`, `Modem.cpp`, `ModemV24.cpp`
   - Added `CMD_P25_DATA_IMM` (`0x3AU`) immediate-priority P25 data command.
-  - Immediate frames bypass the stale normal P25 FIFO space check and do not consume normal P25 FIFO space; V.24/DFSI path accepts the immediate command and normalizes the command byte.
-- `src/host/Host.P25.cpp`
-  - Pass the immediate-frame flag from the P25 TX queue when writing to the modem so grants are not blocked by normal FIFO status.
+  - By default, the host prioritizes immediate frames in its queue, waits for space before dequeueing, and sends standard P25 data (`0x31`). Short and long frames consume normal FIFO space.
+  - Set `-DENABLE_P25_IMMEDIATE_FIFO=ON` only for firmware implementing `0x3A` and a separate FIFO. These frames bypass normal space accounting. V.24/DFSI retains its own command normalization.
 - `src/host/p25/Control.h`, `Control.cpp`
   - `peekFrameLength(bool* imm)` scans queues under lock and reports immediate queue priority.
   - Loss watchdog is kept alive on every inbound RF frame so abrupt stream loss releases calls promptly.
@@ -520,18 +519,10 @@ The RID snapshot marker is used by the patched FNE `TrafficNetwork.cpp` (branch 
 ### 5. P25 Trellis 3/4 list decoder and PDU serial-number check (`master`)
 
 - `src/common/edac/Trellis.h`, `src/common/edac/Trellis.cpp`
-  - List size raised from 8 to 32 (`TRELLIS_34_MAX_LIST_PATHS = 32U`); the
-    decoder itself keeps up to 2048 local candidates (`TRELLIS_34_LOCAL_MAX_PATHS`)
-    on heap-backed thread-local storage instead of fixed stack arrays.
-  - `decode34List()` returns all retained candidate paths so the caller's CRC-9
-    check can pick a codeword that differs from the maximum-likelihood path under noise.
-  - Survivor lists are merged from all predecessor states in metric order; ties
-    at the truncation boundary are marked `truncated`. `prevRank` widened to 16 bits.
+  - `decode34List()` returns up to 32 tied best paths. `decode34Ranked()` provides up to 2048 paths in metric order for callers with independent checks.
 - `src/common/p25/data/DataBlock.h`, `src/common/p25/data/DataBlock.cpp`
-  - `DataBlock::decode()` takes an optional `expectedSerialNo` (7-bit block serial).
-  - Confirmed PDUs try up to 2048 CRC-9 candidates; a candidate that matches both
-    CRC-9 and the expected serial number wins. If no candidate matches the serial,
-    the first CRC-9-valid candidate is used as fallback and a warning is logged.
+  - Confirmed blocks first try one survivor and verify CRC-9. A known 7-bit serial must also match. Failure triggers ranked search with both checks. A block with no matching candidate is rejected.
+  - With an unknown serial (`-1`), only tied best paths are eligible. Without trellis coding the single supplied block must pass the same checks.
 - `src/common/p25/data/Assembler.cpp`
   - Passes the block index as the expected serial number for CONFIRMED PDUs.
 - `src/common/p25/lc/tsbk/TSBKFactory.cpp`

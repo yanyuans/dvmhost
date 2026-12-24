@@ -60,6 +60,11 @@ file(GLOB common_SRC CONFIGURE_DEPENDS
     "src/common/*.cpp"
 )
 
+# The host does not require the FNE's Linux TUN/TAP backend.
+if (APPLE)
+    list(FILTER common_SRC EXCLUDE REGEX "/network/viface/")
+endif (APPLE)
+
 file(GLOB common_INCLUDE CONFIGURE_DEPENDS
     # DMR module
     "src/common/dmr/*.h"
